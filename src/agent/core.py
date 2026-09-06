@@ -16,7 +16,9 @@ from ..database import Database
 from .skill_loader import SkillManager
 
 
-MAX_CONTEXT_TOKENS = 6000  # 上下文窗口保留 token 上限（粗估）
+# 上下文窗口保留 token 上限（粗估）。6000 对多步工具任务太小：几次工具返回
+# 就会把早期消息截掉，模型丢失任务目标后就开始“自己发挥”。
+MAX_CONTEXT_TOKENS = 24000
 
 # 某些模型（如 GLM）会调用自己内置的工具名而非用户注册的工具名。
 # 这里做一层映射，将模型内置别名路由到我们已注册的工具。
@@ -25,6 +27,21 @@ _MAP_BUILTIN_TOOLS = {
     "web_browser": "web_fetch",     # 某些模型的浏览器 → web_fetch
     "code_interpreter": "run_python_sandbox",  # 代码解释器 → 沙箱
 }
+
+# 多步骤任务的序列标记。命中时不强制首轮工具，否则“读 A 后写 B”这类请求
+# 会被锁在 write_file 上，在还没读到内容时就写出错的结果。
+_SEQUENCE_MARKERS = (
+    "然后", "接着", "之后", "随后", "最后", "再把", "再将", "再用", "先读", "先把",
+    "并保存", "并写入", "并读取", "并验证", "并检查", "再告诉", "再报告", "依次",
+)
+
+
+def _looks_multi_step(text: str) -> bool:
+    lowered = (text or "").strip()
+    if any(marker in lowered for marker in _SEQUENCE_MARKERS):
+        return True
+    # 形如 “1. … 2. …” 的清单式请求也是多步骤。
+    return len(re.findall(r"(?:^|\n)\s*\d+[.、)]\s*\S", lowered)) >= 2
 
 
 # 匹配模型输出中的引用标记：
@@ -103,39 +120,53 @@ def _estimate_tokens(text: str) -> int:
 
 
 def _truncate_history(messages: list, max_tokens: int) -> list:
-    """截断历史消息以控制上下文窗口大小
-    
-    保留策略：始终保留 system prompt + 最近 N 条消息
+    """截断历史消息以控制上下文窗口大小。
+
+    保留 system prompt 与最近消息；切点不能落在 assistant.tool_calls 与对应 tool
+    结果之间，否则上游会因 tool_call_id 对不上而整体报错（实测为
+    TOOL_USE_RESULT_MISMATCH）。
     """
     if len(messages) <= 2:
         return messages
-    
+
     system = messages[0]  # system prompt 始终保留
     rest = messages[1:]
-    
-    # 从后往前累加 token，直到超出预算
+
     total = _estimate_tokens(system.get("content", "") if isinstance(system, dict) else "")
     keep_from = 0
-    
+
     for i in range(len(rest) - 1, -1, -1):
         msg = rest[i]
         content = msg.get("content", "") or ""
         tokens = _estimate_tokens(content)
+        # 工具调用参数也占上下文，漏算会让预估远低于真实开销。
+        for call in msg.get("tool_calls") or []:
+            arguments = ((call or {}).get("function") or {}).get("arguments") or ""
+            tokens += _estimate_tokens(arguments)
         if total + tokens > max_tokens:
             keep_from = i + 1
             break
         total += tokens
-    
+
+    keep_from = _shift_past_orphan_tool_results(rest, keep_from)
+    if keep_from >= len(rest):
+        # 宁可超出预算，也不能把最后一轮对话全删掉。
+        keep_from = _shift_past_orphan_tool_results(rest, max(0, len(rest) - 1))
+
     truncated = [system] + rest[keep_from:]
-    
-    # 如果截断了，在开头加一条摘要提示
     if keep_from > 0:
         truncated.insert(1, {
             "role": "system",
             "content": f"[注意：早期 {keep_from} 条消息已被截断以控制上下文长度]",
         })
-    
     return truncated
+
+
+def _shift_past_orphan_tool_results(rest: list, keep_from: int) -> int:
+    """把切点往后移，直到第一条保留消息不再是孤立的 tool 结果。"""
+    while keep_from < len(rest) and rest[keep_from].get("role") == "tool":
+        keep_from += 1
+    return keep_from
 
 
 @dataclass
@@ -254,6 +285,8 @@ class AgentCore:
             f"你当前的工作目录（当前目录 / cwd）是：`{workdir}`。\n"
             f"- 文件工具（read_file/write_file/edit_file/list_dir/glob_files）与 run_command 都以此目录为基准。\n"
             f"- 传入相对路径（如 `note.txt`、`sub/a.md`）会被解析到该工作目录下；需要访问别处时请使用绝对路径。\n"
+            f"- 项目代码根目录是：`{BASE_DIR}`。读取类工具在工作目录下找不到目标时会自动回退到这个根目录，"
+            f"因此 `src/...`、`tests/...` 这类仓库内路径可以直接读；但写入与编辑始终以工作目录为基准。\n"
             f"- 当用户说“当前目录”“这里”“工作目录”时，即指上面这个路径。"
         )
 
@@ -273,8 +306,14 @@ class AgentCore:
 - 抓取网页正文必须调用 `web_fetch` 工具
 - 知识库检索必须调用 `search_knowledge` 或 `get_item` 工具
 - 当用户要求执行某个动作（写入/编辑/命令）时，应直接调用对应工具，不要仅在文本中描述意图
+- 工具返回错误时，先根据错误修正参数或换用合适工具；不要把“尝试过”当成“已完成”
+- 后续步骤依赖前一步结果时，必须读取真实工具结果后再继续，不要猜测文件内容、命令输出或条目 ID
 
 ## 工作原则
+- 开始前先在内部明确用户要得到的最终结果；多步骤任务要持续执行到结果完成或出现无法自行解决的明确阻塞
+- 能通过现有工具发现的信息不要反问用户；只有缺少必要且无法自行获取的输入时才提问
+- 修改文件或执行操作后，使用合适的读取、检查或测试工具验证结果，再向用户报告完成
+- 不重复调用参数完全相同且已经失败的工具；应调整方法，并如实说明仍未解决的阻塞
 - 回答基于知识库内容时，必须标注来源，格式如：`来源：条目《标题》(ID: N)` 或 `条目 ID: N`
 - 联网搜索结果须标注来源 URL，格式如：`来源：https://...`
 - 抓取网页内容后须在回答中保留来源 URL
@@ -316,8 +355,10 @@ class AgentCore:
         messages = _truncate_history(messages, MAX_CONTEXT_TOKENS)
 
         tools = self.tool_registry.list_tools()
-        explicit_tool = infer_explicit_tool_name(user_message)
-        explicit_call = infer_explicit_tool_call(user_message)
+        # 多步骤请求不适合硬路由：首轮锁定单一工具会让模型跳过前置步骤。
+        multi_step = _looks_multi_step(user_message)
+        explicit_tool = None if multi_step else infer_explicit_tool_name(user_message)
+        explicit_call = None if multi_step else infer_explicit_tool_call(user_message)
 
         # 对参数完整的显式动作做确定性预执行，再让模型基于结果回答。
         # 这同时作为 OpenAI 兼容代理忽略 tool_choice 时的兜底。
@@ -381,6 +422,7 @@ class AgentCore:
                     "messages": messages,
                     "tools": tools if tools else None,
                     "temperature": config.temperature,
+                    "max_tokens": config.max_tokens,
                     "stream": True,
                 }
                 # 用户明确要求某个动作时，首轮只暴露目标工具并强制调用。
@@ -403,7 +445,11 @@ class AgentCore:
             full_content = ""
             thinking_content = ""
             in_thinking = False
-            tool_calls_buffer = []
+            # 以 delta.index 为键累积：部分代理（如 Anthropic 兼容层）的 index 是整个
+            # content block 序号，文本块占据 0，工具调用从 1 开始；按下标补齐列表
+            # 会凭空造出一个空工具调用，导致“未知工具”以及下一轮请求因
+            # tool_call_id 对不上而被上游整体拒绝。
+            tool_calls_by_index: Dict[int, Dict[str, Any]] = {}
             citation_filter = _StreamCitationFilter()
 
             async for chunk in response:
@@ -436,15 +482,16 @@ class AgentCore:
                 if delta.tool_calls:
                     for tc in delta.tool_calls:
                         idx = tc.index if tc.index is not None else 0
-                        while len(tool_calls_buffer) <= idx:
-                            tool_calls_buffer.append({"id": "", "function": {"name": "", "arguments": ""}})
+                        slot = tool_calls_by_index.setdefault(
+                            idx, {"id": "", "function": {"name": "", "arguments": ""}}
+                        )
                         if tc.id:
-                            tool_calls_buffer[idx]["id"] = tc.id
+                            slot["id"] = tc.id
                         if tc.function:
                             if tc.function.name:
-                                tool_calls_buffer[idx]["function"]["name"] = tc.function.name
+                                slot["function"]["name"] = tc.function.name
                             if tc.function.arguments:
-                                tool_calls_buffer[idx]["function"]["arguments"] += tc.function.arguments
+                                slot["function"]["arguments"] += tc.function.arguments
 
             # 刷新 citation filter 缓冲区中的剩余内容
             remaining = citation_filter.flush()
@@ -455,6 +502,13 @@ class AgentCore:
             # 思考结束但没有正文内容的情况
             if in_thinking:
                 yield {"type": "thinking_done", "content": ""}
+
+            # 只保留真正带函数名的调用，并按下标顺序执行。
+            tool_calls_buffer = [
+                tool_calls_by_index[key]
+                for key in sorted(tool_calls_by_index)
+                if tool_calls_by_index[key]["function"]["name"].strip()
+            ]
 
             # Ensure every tool call has a valid id (Gemini may not provide one)
             for i, tc in enumerate(tool_calls_buffer):
@@ -581,8 +635,58 @@ class AgentCore:
                 }
                 messages.append({"role": "tool", "tool_call_id": entry["call_id"], "content": tool_result})
 
-        # 超过最大轮数
-        yield {"type": "error", "content": "工具调用轮数超限，请简化请求"}
+            # 工具结果会让上下文快速膨胀；不控制会在后几轮被上游拒掉。
+            messages = _truncate_history(messages, MAX_CONTEXT_TOKENS)
+
+        # 轮数用尽：把已完成的工作交给模型做一次无工具收尾，而不是只抛一条错误。
+        async for event in self._final_answer_without_tools(
+            client, config, messages, conversation_id, complete_text
+        ):
+            yield event
+
+    async def _final_answer_without_tools(
+        self, client, config, messages: list, conversation_id: int, complete_text: str
+    ) -> AsyncGenerator[Dict[str, Any], None]:
+        """轮数用尽时的收尾：禁用工具，让模型基于已有结果给出结论。
+
+        直接回“轮数超限”会把已经做完的工作全部丢掉，用户只看到一条错误。
+        """
+        messages = messages + [{
+            "role": "user",
+            "content": (
+                "工具调用轮数已达上限，现在不能再调用工具。请基于已有的工具结果直接给出最终回答："
+                "已完成的部分、得到的结果，以及尚未完成的部分和建议的下一步。"
+            ),
+        }]
+        text = ""
+        try:
+            response = await client.chat.completions.create(
+                model=config.model,
+                messages=messages,
+                temperature=config.temperature,
+                max_tokens=config.max_tokens,
+                stream=True,
+            )
+            async for chunk in response:
+                if not chunk.choices:
+                    continue
+                piece = chunk.choices[0].delta.content or ""
+                if piece:
+                    text += piece
+                    yield {"type": "text", "content": piece}
+        except Exception as exc:  # noqa: BLE001 - 上游异常类型不稳定
+            yield {
+                "type": "error",
+                "content": f"工具调用轮数超限，且收尾回答失败: {type(exc).__name__}: {exc}",
+            }
+            return
+
+        final = (complete_text + text).strip()
+        if not final:
+            yield {"type": "error", "content": "工具调用轮数超限，请拆分任务后重试"}
+            return
+        await self._save_message(conversation_id, "assistant", final)
+        yield {"type": "done", "content": final, "conversation_id": conversation_id}
 
     async def _save_message(
         self,

@@ -41,6 +41,27 @@ async def test_asr_transcribe_file(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_asr_non_json_response_has_readable_error(tmp_path):
+    """上游网关返回纯文本时不泄漏 JSON 解码异常。"""
+    from src.asr import ASRClient
+
+    audio_file = tmp_path / 'test.mp3'
+    audio_file.write_bytes(b'fake audio')
+    response = MagicMock(status_code=200, text='Internal Server Error')
+    response.headers = {'content-type': 'text/plain'}
+    response.json.side_effect = ValueError('not json')
+
+    with patch('httpx.AsyncClient') as client_class:
+        client = AsyncMock()
+        client.__aenter__ = AsyncMock(return_value=client)
+        client.__aexit__ = AsyncMock(return_value=False)
+        client.post = AsyncMock(return_value=response)
+        client_class.return_value = client
+        with pytest.raises(RuntimeError, match='ASR 服务返回非 JSON 响应'):
+            await ASRClient(api_key='test-key').transcribe_file(audio_file, max_retries=1)
+
+
+@pytest.mark.asyncio
 async def test_asr_transcribe_segments(tmp_path, monkeypatch):
     """测试分段并发转录"""
     from src.asr import ASRClient

@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import List, Optional, Callable
 
 import httpx
+import json
 
 from .config import get_config
 
@@ -24,7 +25,7 @@ class ASRClient:
     ):
         config = get_config().asr
         self.base_url = (base_url or config.base_url).rstrip('/')
-        self.api_key = api_key or config.api_key
+        self.api_key = config.api_key if api_key is None else api_key
         self.model = model or config.model
         self.concurrent = concurrent or config.concurrent
 
@@ -73,11 +74,19 @@ class ASRClient:
                         f"ASR 请求失败 (HTTP {response.status_code}): {response.text[:200]}"
                     )
 
-                result = response.json()
-                text = result.get('text', '')
-                if not text:
-                    raise RuntimeError(f"ASR 返回空文本: {response.text[:200]}")
-                return text
+                try:
+                    result = response.json()
+                except (ValueError, json.JSONDecodeError) as exc:
+                    content_type = response.headers.get("content-type", "")
+                    body = response.text[:500].replace("\n", " ")
+                    raise RuntimeError(f"ASR 服务返回非 JSON 响应 (Content-Type: {content_type or 'unknown'}): {body}") from exc
+                if not isinstance(result, dict):
+                    raise RuntimeError(f"ASR 返回格式错误: {response.text[:300]}")
+                if 'text' not in result:
+                    raise RuntimeError(f"ASR 返回中缺少 text 字段: {response.text[:300]}")
+                # 无人说话的片段（纯音乐/静音）会合法地返回空文本。
+                # 把它当错误会让整份转录失败，因此仅当作空结果向上返回。
+                return result.get('text') or ""
 
             except Exception as e:
                 if attempt == max_retries - 1:

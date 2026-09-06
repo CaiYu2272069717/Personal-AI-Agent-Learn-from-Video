@@ -11,36 +11,55 @@ from typing import List, Optional
 from ..config import get_config
 
 
+def _decode(raw) -> str:
+    """解码子进程输出。
+
+    ffmpeg/ffprobe 以 UTF-8 输出，而 Windows 控制台默认编码是 GBK。若依赖
+    subprocess 的 text=True 按本地编码解码，非法字节会在读取线程里抛
+    UnicodeDecodeError，stdout 则静默变成 None。这里统一取字节自行解码。
+    """
+    if raw is None:
+        return ""
+    if isinstance(raw, str):
+        return raw
+    return raw.decode("utf-8", errors="replace")
+
+
 def _run_ffmpeg(args: List[str], timeout: int = 300) -> subprocess.CompletedProcess:
     """执行 ffmpeg 命令"""
     cmd = ["ffmpeg", "-y"] + args
-    result = subprocess.run(
-        cmd,
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-    )
+    try:
+        result = subprocess.run(cmd, capture_output=True, timeout=timeout)
+    except FileNotFoundError as exc:
+        raise RuntimeError(
+            "未找到 ffmpeg，请先安装 ffmpeg 并将其加入 PATH 后重试"
+        ) from exc
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(f"ffmpeg 执行超时（{timeout}s）") from exc
     if result.returncode != 0:
-        raise RuntimeError(f"ffmpeg 执行失败: {result.stderr[:500]}")
+        raise RuntimeError(f"ffmpeg 执行失败: {_decode(result.stderr)[-500:]}")
     return result
 
 
 def _get_duration(filepath: Path) -> float:
-    """获取音频/视频时长（秒）"""
+    """获取音频/视频时长（秒）；无法探测时返回 0.0"""
     cmd = [
         "ffprobe", "-v", "quiet",
         "-print_format", "json",
         "-show_format",
         str(filepath)
     ]
-    result = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+    try:
+        result = subprocess.run(cmd, capture_output=True, timeout=30)
+    except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+        return 0.0
     if result.returncode != 0:
         return 0.0
     import json
     try:
-        data = json.loads(result.stdout)
+        data = json.loads(_decode(result.stdout) or "{}")
         return float(data.get("format", {}).get("duration", 0))
-    except (json.JSONDecodeError, ValueError):
+    except (json.JSONDecodeError, TypeError, ValueError):
         return 0.0
 
 

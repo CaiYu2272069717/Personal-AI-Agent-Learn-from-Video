@@ -321,10 +321,10 @@ async function startAgentRun(message, userMsgEl) {
     const thinkingContent = msgEl.querySelector('.msg-thinking-body');
     const contentEl = msgEl.querySelector('.message-content');
     const statusEl = msgEl.querySelector('.msg-status');
+    const processList = ensureProcessPanel(msgEl);
 
     let thinkingText = '';
     let contentText = '';
-
     try {
         // Step 1: Create run via backend (persists conversation + user message)
         const chatResp = await fetch('/api/agent/chat', {
@@ -386,11 +386,13 @@ async function startAgentRun(message, userMsgEl) {
                                 thinkingText += data.content;
                                 thinkingContent.textContent = thinkingText;
                                 thinkingContent.scrollTop = thinkingContent.scrollHeight;
+                                appendProcessEvent(processList, 'thinking', data.content);
                             }
                             break;
 
                         case 'thinking_done':
                             thinkingContainer.classList.add('collapsed');
+                            appendProcessEvent(processList, 'thinking_done', data);
                             break;
 
                         case 'text':
@@ -407,20 +409,30 @@ async function startAgentRun(message, userMsgEl) {
 
                         case 'tool_call':
                             statusEl.style.display = 'block';
+                            appendProcessEvent(processList, 'tool_call', data);
                             statusEl.innerHTML = `<span class="msg-tool-badge">⚡ ${escapeHtml(data.tool || data.content || '工具调用')}</span>`;
                             break;
 
                         case 'tool_result':
+                            appendProcessEvent(processList, 'tool_result', data);
                             statusEl.innerHTML = `<span class="msg-tool-badge done">✓ ${escapeHtml(data.tool || data.content || '完成')}</span>`;
+                            break;
+
+                        case 'tool_blocked':
+                            appendProcessEvent(processList, 'tool_blocked', data);
+                            statusEl.style.display = 'block';
+                            statusEl.innerHTML = `<span class="msg-tool-badge">${escapeHtml(data.reason || data.tool || '工具已拦截')}</span>`;
                             break;
 
                         case 'status':
                             statusEl.style.display = 'block';
+                            appendProcessEvent(processList, 'status', data);
                             statusEl.innerHTML = `<span class="msg-tool-badge">${escapeHtml(data.label || data.content || '处理中')}</span>`;
                             break;
 
                         case 'confirm_needed':
                             showConfirmDialog(data);
+                            appendProcessEvent(processList, 'confirm_needed', data);
                             break;
 
                         case 'done':
@@ -433,12 +445,14 @@ async function startAgentRun(message, userMsgEl) {
                             return;
 
                         case 'error':
+                            appendProcessEvent(processList, 'error', data);
                             contentEl.innerHTML += `<span class="msg-error">❌ ${escapeHtml(data.content || '未知错误')}</span>`;
                             finishStream(contentText, msgEl);
                             loadConversations();
                             return;
 
                         case 'cancelled':
+                            appendProcessEvent(processList, 'cancelled', data);
                             contentEl.innerHTML += `<span class="msg-error">⏹ ${escapeHtml(data.content || '已停止')}</span>`;
                             finishStream(contentText, msgEl);
                             return;
@@ -585,12 +599,179 @@ function createAssistantBubble() {
                 <div class="msg-thinking-body"></div>
             </div>
             <div class="msg-status" style="display:none"></div>
+            <details class="msg-process" open style="display:none"><summary>执行过程 <span class="msg-process-count"></span></summary><div class="msg-process-list"></div></details>
             <div class="message-content"><span class="typing-indicator"><span></span><span></span><span></span></span></div>
         </div>
     `;
     container.appendChild(div);
     scrollToBottom();
     return div;
+}
+
+function ensureProcessPanel(msgEl) {
+    const panel = msgEl.querySelector('.msg-process');
+    if (!panel) return null;
+    return panel.querySelector('.msg-process-list');
+}
+
+/* ====== Execution trace panel: one collapsible step per event ====== */
+const PROCESS_STEP_ICONS = { thinking: '○', tool: '→', done: '✓', error: '✕', wait: '●' };
+
+function refreshProcessSummary(list) {
+    const panel = list.closest('.msg-process');
+    const count = panel && panel.querySelector('.msg-process-count');
+    if (count) count.textContent = list.children.length + ' 步';
+}
+
+function createProcessStep(list, type, label, callId) {
+    const panel = list.closest('.msg-process');
+    if (panel) panel.style.display = 'block';
+    const step = document.createElement('details');
+    step.className = 'msg-step';
+    step.dataset.type = type;
+    if (callId) step.dataset.callId = callId;
+    step.innerHTML =
+        '<summary><span class="msg-step-icon"></span>'
+        + '<span class="msg-step-label"></span>'
+        + '<span class="msg-step-note"></span></summary>'
+        + '<div class="msg-step-body"></div>';
+    step.querySelector('.msg-step-label').textContent = label;
+    list.appendChild(step);
+    refreshProcessSummary(list);
+    return step;
+}
+
+function setStepState(step, state) {
+    step.dataset.state = state;
+    const icon = step.querySelector('.msg-step-icon');
+    if (icon) icon.textContent = PROCESS_STEP_ICONS[state] || PROCESS_STEP_ICONS.tool;
+}
+
+function setStepNote(step, note) {
+    const el = step.querySelector('.msg-step-note');
+    if (el) el.textContent = note || '';
+}
+
+function stepBlock(step, name) {
+    const body = step.querySelector('.msg-step-body');
+    let block = body.querySelector('pre[data-block="' + name + '"]');
+    if (!block) {
+        block = document.createElement('pre');
+        block.dataset.block = name;
+        body.appendChild(block);
+    }
+    return block;
+}
+
+function formatStepPayload(value) {
+    if (value === null || value === undefined) return '';
+    if (typeof value === 'object') {
+        try { return JSON.stringify(value, null, 2); } catch (_) { return String(value); }
+    }
+    const text = String(value);
+    const trimmed = text.trim();
+    if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+        try { return JSON.stringify(JSON.parse(trimmed), null, 2); } catch (_) { return text; }
+    }
+    return text;
+}
+
+function oneLine(text, limit) {
+    const flat = String(text || '').replace(/\s+/g, ' ').trim();
+    return flat.length > limit ? flat.slice(0, limit) + '…' : flat;
+}
+
+function findToolStep(list, callId, toolName) {
+    if (callId) {
+        const byId = list.querySelector('.msg-step[data-call-id="' + CSS.escape(callId) + '"]');
+        if (byId) return byId;
+    }
+    // 无 call_id 时（部分代理不回传）回填最后一个同名未完成步骤。
+    const steps = list.querySelectorAll('.msg-step[data-type="tool"][data-state="tool"]');
+    for (let i = steps.length - 1; i >= 0; i--) {
+        if (!toolName || steps[i].dataset.tool === toolName) return steps[i];
+    }
+    return null;
+}
+
+function appendProcessEvent(list, type, payload) {
+    if (!list) return;
+    const data = (typeof payload === 'string') ? { content: payload } : (payload || {});
+
+    if (type === 'thinking') {
+        // 推理是逐字增量，合并到当前思考步骤，避免上百个碎片行。
+        const last = list.lastElementChild;
+        let step = (last && last.dataset.type === 'thinking' && last.dataset.state === 'thinking') ? last : null;
+        if (!step) {
+            step = createProcessStep(list, 'thinking', '思考');
+            setStepState(step, 'thinking');
+        }
+        const block = stepBlock(step, 'thinking');
+        block.textContent += (data.content || '');
+        setStepNote(step, oneLine(block.textContent.slice(-160), 90));
+        return;
+    }
+
+    if (type === 'thinking_done') {
+        const steps = list.querySelectorAll('.msg-step[data-type="thinking"]');
+        const step = steps[steps.length - 1];
+        if (step) {
+            setStepState(step, 'done');
+            const chars = (stepBlock(step, 'thinking').textContent || '').length;
+            setStepNote(step, chars ? chars + ' 字' : '');
+        }
+        return;
+    }
+
+    if (type === 'tool_call' || type === 'confirm_needed') {
+        const name = data.tool || data.content || '工具调用';
+        let step = findToolStep(list, data.call_id, name);
+        if (!step || step.dataset.tool !== name) {
+            step = createProcessStep(list, 'tool', name, data.call_id);
+            step.dataset.tool = name;
+        }
+        setStepState(step, type === 'confirm_needed' ? 'wait' : 'tool');
+        if (data.args !== undefined) {
+            const args = formatStepPayload(data.args);
+            stepBlock(step, 'args').textContent = args;
+            setStepNote(step, oneLine(args, 80));
+        }
+        if (type === 'confirm_needed') setStepNote(step, data.reason ? oneLine(data.reason, 80) : '等待确认');
+        return;
+    }
+
+    if (type === 'tool_result') {
+        const name = data.tool || '工具';
+        let step = findToolStep(list, data.call_id, name);
+        if (!step) {
+            step = createProcessStep(list, 'tool', name, data.call_id);
+            step.dataset.tool = name;
+        }
+        const result = formatStepPayload(data.result !== undefined ? data.result : data.content);
+        if (result) stepBlock(step, 'result').textContent = result;
+        const failed = data.rejected || /^\s*\{"error"/.test(result);
+        setStepState(step, failed ? 'error' : 'done');
+        setStepNote(step, oneLine(result, 80));
+        return;
+    }
+
+    if (type === 'status') return;  // 心跳事件，已由顶部状态徽章展示
+
+    const labels = { tool_blocked: '工具已拦截', error: '错误', cancelled: '已停止' };
+    const step = createProcessStep(list, type, labels[type] || type);
+    setStepState(step, type === 'cancelled' ? 'done' : 'error');
+    const detail = formatStepPayload(data.reason || data.content || data.result || '');
+    if (detail) stepBlock(step, 'detail').textContent = detail;
+    setStepNote(step, oneLine([data.tool, detail].filter(Boolean).join(' '), 80));
+}
+
+function restoreProcessTrace(msgEl, trace) {
+    if (!msgEl || !trace || !Array.isArray(trace.events) || !trace.events.length) return;
+    const list = ensureProcessPanel(msgEl);
+    if (!list) return;
+    for (const event of trace.events) appendProcessEvent(list, event.type, event);
+    const panel = list.closest('.msg-process');
+    if (panel && list.children.length) panel.removeAttribute('open');
 }
 
 function finishStream(text, el) {
@@ -606,6 +787,8 @@ function finishStream(text, el) {
     // Hide status after a moment
     const statusEl = el.querySelector('.msg-status');
     if (statusEl) setTimeout(() => { statusEl.style.display = 'none'; }, 3000);
+    const processPanel = el.querySelector('.msg-process');
+    if (processPanel) processPanel.removeAttribute('open');
 
     // Save to history
     if (text) {
@@ -729,7 +912,8 @@ async function loadConversation(id, opts = {}) {
                 appendUserMessage(msg.content, { id: msg.id, canRevert: !!msg.can_revert });
                 messages.push({ role: 'user', content: msg.content });
             } else if (msg.role === 'assistant') {
-                appendAssistantMessage(msg.content);
+                const msgEl = appendAssistantMessage(msg.content);
+                restoreProcessTrace(msgEl, msg.agent_trace);
                 messages.push({ role: 'assistant', content: msg.content });
             }
         }
@@ -759,6 +943,7 @@ async function reconnectToRun(runId) {
     const thinkingContent = msgEl.querySelector('.msg-thinking-body');
     const contentEl = msgEl.querySelector('.message-content');
     const statusEl = msgEl.querySelector('.msg-status');
+    const processList = ensureProcessPanel(msgEl);
     let thinkingText = '';
     let contentText = '';
 
@@ -780,18 +965,21 @@ async function reconnectToRun(runId) {
                     const data = evt.data || {};
                     switch (evt.type || data.type) {
                         case 'thinking':
-                            if (data.content) { thinkingContainer.style.display = 'block'; thinkingText += data.content; thinkingContent.textContent = thinkingText; }
+                            if (data.content) { thinkingContainer.style.display = 'block'; thinkingText += data.content; thinkingContent.textContent = thinkingText; appendProcessEvent(processList, 'thinking', data.content); }
                             break;
-                        case 'thinking_done': thinkingContainer.classList.add('collapsed'); break;
+                        case 'thinking_done': thinkingContainer.classList.add('collapsed'); appendProcessEvent(processList, 'thinking_done', data); break;
                         case 'text': case 'content':
                             contentText += (data.content || ''); contentEl.innerHTML = renderMarkdown(contentText); break;
                         case 'text_discard':
                             contentText = ''; contentEl.innerHTML = ''; break;
-                        case 'tool_call': statusEl.style.display = 'block'; statusEl.innerHTML = `<span class="msg-tool-badge">⚡ ${escapeHtml(data.tool || data.content || '工具调用')}</span>`; break;
-                        case 'tool_result': statusEl.innerHTML = `<span class="msg-tool-badge done">✓ ${escapeHtml(data.tool || data.content || '完成')}</span>`; break;
+                        case 'tool_call': statusEl.style.display = 'block'; statusEl.innerHTML = `<span class="msg-tool-badge">⚡ ${escapeHtml(data.tool || data.content || '工具调用')}</span>`; appendProcessEvent(processList, 'tool_call', data); break;
+                        case 'tool_result': statusEl.innerHTML = `<span class="msg-tool-badge done">✓ ${escapeHtml(data.tool || data.content || '完成')}</span>`; appendProcessEvent(processList, 'tool_result', data); break;
+                        case 'tool_blocked': statusEl.style.display = 'block'; statusEl.innerHTML = `<span class="msg-tool-badge">${escapeHtml(data.reason || data.tool || '工具已拦截')}</span>`; appendProcessEvent(processList, 'tool_blocked', data); break;
+                        case 'status': statusEl.style.display = 'block'; statusEl.innerHTML = `<span class="msg-tool-badge">${escapeHtml(data.label || data.content || '处理中')}</span>`; appendProcessEvent(processList, 'status', data); break;
+                        case 'confirm_needed': showConfirmDialog(data); appendProcessEvent(processList, 'confirm_needed', data); break;
                         case 'done': if (!contentText && data.content) { contentText = data.content; contentEl.innerHTML = renderMarkdown(contentText); } finishStream(contentText, msgEl); loadConversations(); return;
-                        case 'error': contentEl.innerHTML += `<span class="msg-error">❌ ${escapeHtml(data.content || '')}</span>`; finishStream(contentText, msgEl); return;
-                        case 'cancelled': contentEl.innerHTML += `<span class="msg-error">⏹ ${escapeHtml(data.content || '已停止')}</span>`; finishStream(contentText, msgEl); return;
+                        case 'error': appendProcessEvent(processList, 'error', data); contentEl.innerHTML += `<span class="msg-error">❌ ${escapeHtml(data.content || '')}</span>`; finishStream(contentText, msgEl); return;
+                        case 'cancelled': appendProcessEvent(processList, 'cancelled', data); contentEl.innerHTML += `<span class="msg-error">⏹ ${escapeHtml(data.content || '已停止')}</span>`; finishStream(contentText, msgEl); return;
                     }
                 }
                 scrollToBottom();
@@ -811,6 +999,7 @@ function appendAssistantMessage(text) {
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2L2 7l10 5 10-5-10-5z"/><path d="M2 17l10 5 10-5"/><path d="M2 12l10 5 10-5"/></svg>
         </div>
         <div class="message-body">
+            <details class="msg-process" style="display:none"><summary>执行过程 <span class="msg-process-count"></span></summary><div class="msg-process-list"></div></details>
             <div class="message-content">${renderMarkdown(text)}</div>
         </div>
     `;
@@ -818,6 +1007,7 @@ function appendAssistantMessage(text) {
     if (typeof hljs !== 'undefined') {
         div.querySelectorAll('pre code').forEach(block => hljs.highlightElement(block));
     }
+    return div;
 }
 
 async function newConversation() {

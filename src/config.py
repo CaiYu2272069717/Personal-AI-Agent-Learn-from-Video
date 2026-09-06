@@ -256,3 +256,20 @@ def resolve_agent_path(path: str) -> Path:
     if candidate.is_absolute():
         return candidate
     return (get_agent_workdir() / candidate).resolve(strict=False)
+
+
+def resolve_existing_agent_path(path: str) -> Path:
+    """为只读操作解析路径，工作目录未命中时回退到项目根。
+
+    工作目录默认是 workspace/，而用户提到 `src/agent`、`tests` 这类路径时指的是项目根。
+    只读工具在工作目录下找不到目标时再试项目根，能省掉几轮无效探路；写入类
+    操作不走这条回退，避免新建文件落在意料之外的目录。
+    """
+    candidate = Path(path).expanduser()
+    if candidate.is_absolute():
+        return candidate
+    primary = (get_agent_workdir() / candidate).resolve(strict=False)
+    if primary.exists():
+        return primary
+    fallback = (BASE_DIR / candidate).resolve(strict=False)
+    return fallback if fallback.exists() else primary

@@ -340,6 +340,21 @@ document.addEventListener('DOMContentLoaded', () => {
   });
 });
 
+// 错误响应并不总是 JSON：网关超时、代理报错会返回 HTML 或纯文本。
+// 直接 resp.json() 会抛 JSON 解析错误，把真正的失败原因遮盖掉。
+async function readError(resp, fallback) {
+  let raw = '';
+  try { raw = await resp.text(); } catch (_) { raw = ''; }
+  let message = '';
+  try {
+    message = JSON.parse(raw).detail || '';
+  } catch (_) {
+    message = raw.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 300);
+  }
+  if (typeof message !== 'string') message = JSON.stringify(message);
+  return new Error(message || (fallback + ' (HTTP ' + resp.status + ')'));
+}
+
 async function runTranscribe() {
   if (!transcribeFile) return;
   const progress = document.getElementById('transcribe-progress');
@@ -354,7 +369,7 @@ async function runTranscribe() {
   if (lang) form.append('language', lang);
   try {
     const resp = await fetch('/api/tools/transcribe', {method:'POST', body:form});
-    if (!resp.ok) { const e = await resp.json(); throw new Error(e.detail||'\u8F6C\u5F55\u5931\u8D25'); }
+    if (!resp.ok) throw await readError(resp, '\u8F6C\u5F55\u5931\u8D25');
     bar.style.width = '100%'; status.textContent = '\u5B8C\u6210\uFF01';
     const data = await resp.json(); result.textContent = data.text;
   } catch(e) { status.textContent = '\u9519\u8BEF: ' + e.message; }
@@ -369,7 +384,7 @@ async function runDownload() {
   const form = new FormData(); form.append('url', url);
   try {
     const resp = await fetch('/api/tools/download', {method:'POST', body:form});
-    if (!resp.ok) { const e = await resp.json(); throw new Error(e.detail||'\u4E0B\u8F7D\u5931\u8D25'); }
+    if (!resp.ok) throw await readError(resp, '\u4E0B\u8F7D\u5931\u8D25');
     const data = await resp.json(); progress.classList.add('hidden');
     const sizeKB = (data.file_size/1024).toFixed(0);
     result.innerHTML = `<strong>${data.title}</strong><br>\u4F5C\u8005: ${data.author}<br>\u5927\u5C0F: ${sizeKB} KB<br><a href="/api/tools/download/${data.task_id}/file" target="_blank" style="color:var(--accent-text)">\u4E0B\u8F7D\u6587\u4EF6 &rarr;</a>`;
@@ -389,7 +404,7 @@ async function runSummarize() {
   result.textContent = '\u6B63\u5728\u751F\u6210\u603B\u7ED3...';
   try {
     const resp = await fetch('/api/tools/summarize', {method:'POST', body:form});
-    if (!resp.ok) { const e = await resp.json(); throw new Error(e.detail||'\u603B\u7ED3\u5931\u8D25'); }
+    if (!resp.ok) throw await readError(resp, '\u603B\u7ED3\u5931\u8D25');
     const data = await resp.json(); result.textContent = data.summary;
   } catch(e) { result.textContent = '\u9519\u8BEF: ' + e.message; }
 }
@@ -405,7 +420,7 @@ async function runOCR() {
   result.textContent = '\u8BC6\u522B\u4E2D...';
   try {
     const resp = await fetch('/api/tools/ocr', {method:'POST', body:form});
-    if (!resp.ok) { const e = await resp.json(); throw new Error(e.detail||'OCR \u5931\u8D25'); }
+    if (!resp.ok) throw await readError(resp, 'OCR \u5931\u8D25');
     const data = await resp.json(); result.textContent = data.text;
   } catch(e) { result.textContent = '\u9519\u8BEF: ' + e.message; }
 }
@@ -418,7 +433,7 @@ async function runParse() {
   result.textContent = '\u89E3\u6790\u4E2D...';
   try {
     const resp = await fetch('/api/tools/parse', {method:'POST', body:form});
-    if (!resp.ok) { const e = await resp.json(); throw new Error(e.detail||'\u89E3\u6790\u5931\u8D25'); }
+    if (!resp.ok) throw await readError(resp, '\u89E3\u6790\u5931\u8D25');
     const data = await resp.json(); result.textContent = JSON.stringify(data, null, 2);
   } catch(e) { result.textContent = '\u9519\u8BEF: ' + e.message; }
 }
@@ -435,7 +450,7 @@ async function runExtract() {
   progress.classList.remove('hidden'); result.textContent = '';
   try {
     const resp = await fetch('/api/tools/extract-audio', {method:'POST', body:form});
-    if (!resp.ok) { const e = await resp.json(); throw new Error(e.detail||'\u63D0\u53D6\u5931\u8D25'); }
+    if (!resp.ok) throw await readError(resp, '\u63D0\u53D6\u5931\u8D25');
     const data = await resp.json(); progress.classList.add('hidden');
     const sizeKB = (data.file_size/1024).toFixed(0);
     result.innerHTML = `\u97F3\u9891\u5DF2\u63D0\u53D6 (${sizeKB} KB)<br><a href="/api/tools/extract-audio/${data.task_id}/file" target="_blank" style="color:var(--accent-text)">\u4E0B\u8F7D MP3 &rarr;</a>`;

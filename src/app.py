@@ -3,11 +3,16 @@
 import asyncio
 from contextlib import asynccontextmanager
 
+import logging
+
 from fastapi import FastAPI
+from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pathlib import Path
 
 from .config import BASE_DIR
+
+logger = logging.getLogger(__name__)
 
 
 @asynccontextmanager
@@ -95,5 +100,15 @@ def create_app() -> FastAPI:
     app.include_router(tools_router.router, prefix="/api")
     app.include_router(evaluation_router.router, prefix="/api")
     app.include_router(extensions_router.router, prefix="/api")
+
+    # 未捕获异常默认由 Starlette 返回纯文本 "Internal Server Error"，前端 res.json()
+    # 会抛 "Unexpected token 'I'"，把真实原因彻底吞掉。统一改为 JSON 响应。
+    @app.exception_handler(Exception)
+    async def unhandled_exception_handler(request, exc: Exception):
+        logger.exception("unhandled error on %s %s", request.method, request.url.path)
+        return JSONResponse(
+            status_code=500,
+            content={"detail": f"服务器内部错误: {type(exc).__name__}: {exc}"},
+        )
 
     return app

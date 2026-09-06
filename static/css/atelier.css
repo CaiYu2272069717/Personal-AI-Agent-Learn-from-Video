@@ -1574,6 +1574,102 @@ body::after {
 }
 .msg-thinking.collapsed .msg-thinking-body { display: none; }
 
+/* Persistent Codex-style execution trace */
+.msg-process {
+  margin: 4px 0 10px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 4px;
+  background: rgba(19,32,57,.02);
+  font-size: 11.5px;
+}
+.msg-process > summary {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 10px;
+  cursor: pointer;
+  user-select: none;
+  list-style: none;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: .02em;
+  color: var(--text-secondary);
+}
+.msg-process > summary::-webkit-details-marker { display: none; }
+.msg-process > summary::before {
+  content: '▸';
+  font-size: 9px;
+  color: var(--text-tertiary);
+  transition: transform .15s;
+}
+.msg-process[open] > summary::before { transform: rotate(90deg); }
+.msg-process-count { margin-left: auto; font-weight: 400; color: var(--text-tertiary); }
+.msg-process-list {
+  max-height: 320px;
+  overflow-y: auto;
+  padding: 2px 0 4px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+/* One step per event: collapsed by default, expandable for full payload */
+.msg-step { border-bottom: 1px solid rgba(19,32,57,.05); }
+.msg-step:last-child { border-bottom: none; }
+.msg-step > summary {
+  display: grid;
+  grid-template-columns: 14px minmax(0, max-content) minmax(0, 1fr);
+  align-items: baseline;
+  gap: 8px;
+  padding: 5px 10px;
+  cursor: pointer;
+  list-style: none;
+}
+.msg-step > summary::-webkit-details-marker { display: none; }
+.msg-step > summary:hover { background: rgba(19,32,57,.035); }
+.msg-step-icon {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  text-align: center;
+  color: var(--text-tertiary);
+}
+.msg-step[data-state="done"] .msg-step-icon { color: var(--success); }
+.msg-step[data-state="error"] .msg-step-icon { color: var(--error); }
+.msg-step[data-state="tool"] .msg-step-icon,
+.msg-step[data-state="wait"] .msg-step-icon { color: var(--info); }
+.msg-step-label {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.msg-step-note {
+  min-width: 0;
+  font-size: 11px;
+  color: var(--text-tertiary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.msg-step-body { padding: 0 10px 8px 32px; }
+.msg-step-body pre {
+  margin: 0 0 6px;
+  padding: 7px 9px;
+  max-height: 240px;
+  overflow: auto;
+  background: rgba(19,32,57,.04);
+  border-radius: 3px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.55;
+  color: var(--text-secondary);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.msg-step-body pre:last-child { margin-bottom: 0; }
+
 .msg-status {
   margin-bottom: 6px;
 }

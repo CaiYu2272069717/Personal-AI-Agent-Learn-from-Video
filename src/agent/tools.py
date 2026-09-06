@@ -5,6 +5,7 @@
 
 import asyncio
 import json
+import locale
 import logging
 import os
 import re
@@ -15,10 +16,37 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Callable
 from dataclasses import dataclass
 
-from ..config import get_config, WORKDIR, BASE_DIR, get_agent_workdir, resolve_agent_path
+from ..config import (
+    get_config,
+    WORKDIR,
+    BASE_DIR,
+    get_agent_workdir,
+    resolve_agent_path,
+    resolve_existing_agent_path,
+)
 from .snapshots import capture_project_state, record_file_before, record_project_changes
 
 logger = logging.getLogger(__name__)
+
+
+def _decode_process_output(raw) -> str:
+    """解码子进程输出。
+
+    Windows 本地编码是 GBK，而子进程（特别是继承了 PYTHONIOENCODING=utf-8 的
+    python）往往输出 UTF-8。若交由 subprocess 的 text=True 按本地编码解码，非法字节
+    会在读取线程里抛 UnicodeDecodeError，而 stdout 静默变成 None：模型只能看到一个
+    “成功但无输出”的结果，于是反复换写法重试。这里统一取字节自行解码。
+    """
+    if not raw:
+        return ""
+    if isinstance(raw, str):
+        return raw
+    for encoding in ("utf-8", locale.getpreferredencoding(False) or "utf-8"):
+        try:
+            return raw.decode(encoding)
+        except (UnicodeDecodeError, LookupError):
+            continue
+    return raw.decode("utf-8", errors="replace")
 
 
 def infer_explicit_tool_name(user_message: str) -> Optional[str]:
@@ -249,6 +277,10 @@ class ToolRegistry:
         if not tool.handler:
             return json.dumps({"error": f"工具 {name} 无处理函数"}, ensure_ascii=False)
 
+        arguments, arg_error = self._normalise_arguments(tool, arguments)
+        if arg_error:
+            return arg_error
+
         try:
             # 精确记录文件工具；shell 命令通过项目前后状态差异捕获未知改动。
             # 快照路径需与工具实际写入路径一致（相对路径以 Agent 工作目录解析），
@@ -269,7 +301,40 @@ class ToolRegistry:
                 return result
             return json.dumps(result, ensure_ascii=False, default=str)
         except Exception as e:
-            return json.dumps({"error": str(e)}, ensure_ascii=False)
+            return json.dumps(
+                {"error": f"{type(e).__name__}: {e}"}, ensure_ascii=False
+            )
+
+    @staticmethod
+    def _normalise_arguments(tool: ToolDef, arguments: Dict[str, Any]):
+        """校验并清理模型传来的参数。
+
+        模型经常多传一个自造字段或漏传必填项。直接 handler(**arguments) 会抛出
+        模糊的 TypeError，模型看不出该怎么改，往往就卡在同一个错误上反复重试。
+        这里丢弃多余参数，并在缺少必填项时直接告知完整参数名单。
+        """
+        if not isinstance(arguments, dict):
+            return {}, json.dumps(
+                {"error": f"工具 {tool.name} 的参数必须是 JSON 对象"}, ensure_ascii=False
+            )
+        schema = tool.parameters if isinstance(tool.parameters, dict) else {}
+        properties = schema.get("properties")
+        if not isinstance(properties, dict) or not properties:
+            return arguments, ""
+
+        cleaned = {key: value for key, value in arguments.items() if key in properties}
+        missing = [
+            key for key in (schema.get("required") or [])
+            if key not in cleaned or cleaned[key] is None
+        ]
+        if missing:
+            return cleaned, json.dumps({
+                "error": (
+                    f"调用 {tool.name} 缺少必填参数: {', '.join(missing)}"
+                ),
+                "expected_parameters": sorted(properties),
+            }, ensure_ascii=False)
+        return cleaned, ""
 
     def _register_builtin_tools(self):
         """注册内置工具"""
@@ -448,11 +513,18 @@ class ToolRegistry:
         # --- run_command ---
         self.register(ToolDef(
             name="run_command",
-            description="执行 shell 命令",
+            description=(
+                "执行 shell 命令（当前系统上的默认 shell）。必须是单行命令；"
+                "多步骤请用 && 连接，或先用 write_file 写成脚本再执行。"
+                "Windows 上 shell 是 cmd.exe，不支持多行命令串。"
+            ),
             parameters={
                 "type": "object",
                 "properties": {
-                    "command": {"type": "string", "description": "要执行的命令"},
+                    "command": {
+                        "type": "string",
+                        "description": "要执行的单行命令，不可包含换行",
+                    },
                     "timeout": {"type": "integer", "description": "超时秒数", "default": 60},
                 },
                 "required": ["command"],
@@ -551,7 +623,7 @@ class ToolRegistry:
         return await web_fetch(url)
 
     async def _tool_read_file(self, path: str) -> str:
-        p = resolve_agent_path(path)
+        p = resolve_existing_agent_path(path)
         if not p.exists():
             return json.dumps({"error": f"文件不存在: {path}"}, ensure_ascii=False)
         try:
@@ -563,7 +635,7 @@ class ToolRegistry:
             return json.dumps({"error": "非文本文件，无法读取"}, ensure_ascii=False)
 
     async def _tool_list_dir(self, path: str) -> str:
-        p = resolve_agent_path(path)
+        p = resolve_existing_agent_path(path)
         if not p.exists() or not p.is_dir():
             return json.dumps({"error": f"目录不存在: {path}"}, ensure_ascii=False)
         items = []
@@ -576,10 +648,22 @@ class ToolRegistry:
         return json.dumps(items[:100], ensure_ascii=False)
 
     async def _tool_glob_files(self, pattern: str, path: str = ".") -> str:
-        p = resolve_agent_path(path)
+        p = resolve_existing_agent_path(path)
         if not p.exists():
             return json.dumps({"error": f"路径不存在: {path}"}, ensure_ascii=False)
-        files = [str(f) for f in p.rglob(pattern)][:50]
+        # 模型常传 "src/agent/**/*.py" 这类带目录的模式。rglob 会把整个模式当成
+        # 相对每个子目录再匹配一次，结果往往为空；带分隔符时改用 glob 直接匹配。
+        normalised = pattern.replace("\\", "/").lstrip("/")
+        matcher = p.glob if "/" in normalised else p.rglob
+        try:
+            files = [str(f) for f in matcher(normalised)][:50]
+        except (ValueError, OSError) as exc:
+            return json.dumps({"error": f"无效的匹配模式 {pattern}: {exc}"}, ensure_ascii=False)
+        if not files and "/" in normalised:
+            # 比如 "**/agent/*.py" 在错误根目录下会空，退一步只用最后一段文件名模式递归。
+            tail = normalised.rsplit("/", 1)[-1]
+            if tail and tail != normalised:
+                files = [str(f) for f in p.rglob(tail)][:50]
         return json.dumps(files, ensure_ascii=False)
 
     async def _tool_write_file(self, path: str, content: str) -> str:
@@ -589,7 +673,8 @@ class ToolRegistry:
         return json.dumps({"status": "ok", "path": str(p), "size": len(content)}, ensure_ascii=False)
 
     async def _tool_edit_file(self, path: str, old_text: str, new_text: str) -> str:
-        p = resolve_agent_path(path)
+        # edit_file 不会新建文件，回退到项目根不会写出意外路径。
+        p = resolve_existing_agent_path(path)
         if not p.exists():
             return json.dumps({"error": f"文件不存在: {path}"}, ensure_ascii=False)
         content = p.read_text(encoding='utf-8')
@@ -600,22 +685,36 @@ class ToolRegistry:
         return json.dumps({"status": "ok", "path": str(p)}, ensure_ascii=False)
 
     async def _tool_run_command(self, command: str, timeout: int = 60) -> str:
+        if os.name == "nt" and "\n" in (command or "").strip():
+            # cmd.exe 按行解析，多行命串只会执行第一行，剩下的静默丢弃，返回的是
+            # returncode=0 加空输出。与其让模型反复猜，不如直接给出可执行的替代方案。
+            return json.dumps({
+                "error": (
+                    "Windows 下 run_command 不支持多行命令（cmd.exe 只会执行第一行）。"
+                    "请改用以下任一方式：1) 单行命令，多条用 && 连接；"
+                    "2) 先用 write_file 写成 .py/.ps1/.bat 脚本，再执行该脚本；"
+                    "3) 纯计算或数据处理改用 run_python_sandbox。"
+                ),
+            }, ensure_ascii=False)
         try:
             result = await asyncio.to_thread(
                 subprocess.run,
                 command,
                 shell=True,
                 capture_output=True,
-                text=True,
                 timeout=timeout,
                 cwd=str(get_agent_workdir()),
             )
-            output = result.stdout[-3000:] if result.stdout else ""
-            error = result.stderr[-1000:] if result.stderr else ""
+            output = _decode_process_output(result.stdout)[-3000:]
+            error = _decode_process_output(result.stderr)[-1000:]
             return json.dumps({
                 "returncode": result.returncode,
                 "stdout": output,
                 "stderr": error,
+                **(
+                    {"note": "命令正常退出但无任何输出；如需结果请确认命令确实会打印到 stdout"}
+                    if not output and not error else {}
+                ),
             }, ensure_ascii=False)
         except subprocess.TimeoutExpired:
             return json.dumps({"error": f"命令超时（{timeout}s）"}, ensure_ascii=False)

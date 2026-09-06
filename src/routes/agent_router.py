@@ -283,7 +283,44 @@ async def get_messages(conv_id: int):
             (conv_id,),
         )
         rows = await cursor.fetchall()
-    return {"messages": [dict(row) for row in rows]}
+        run_cursor = await db.execute(
+            """SELECT r.user_message_id, r.id, r.status, e.event_json
+                 FROM agent_runs r
+                 LEFT JOIN agent_run_events e ON e.run_id = r.id
+                WHERE r.conversation_id = ?
+                ORDER BY r.created_at, e.id""",
+            (conv_id,),
+        )
+        run_rows = await run_cursor.fetchall()
+
+    traces = {}
+    for user_message_id, run_id, status, event_json in run_rows:
+        if not user_message_id:
+            continue
+        trace = traces.setdefault(user_message_id, {"run_id": run_id, "status": status, "events": []})
+        trace["status"] = status
+        if event_json:
+            try:
+                event = json.loads(event_json)
+            except json.JSONDecodeError:
+                continue
+            if event.get("type") in {
+                "thinking", "thinking_done", "tool_call", "tool_result", "tool_blocked",
+                "confirm_needed", "error", "cancelled",
+            }:
+                trace["events"].append(event)
+
+    result = []
+    pending_trace = None
+    for row in rows:
+        message = dict(row)
+        if message["role"] == "user":
+            pending_trace = traces.get(message["id"])
+        elif message["role"] == "assistant" and pending_trace:
+            message["agent_trace"] = pending_trace
+            pending_trace = None
+        result.append(message)
+    return {"messages": result}
 
 
 @router.get("/conversations/{conv_id}/active-run")
@@ -440,15 +477,15 @@ async def direct_stream_chat(req: StreamChatRequest):
                 elif event_type == "thinking_done":
                     yield f"event: thinking_done\ndata: {json.dumps({'content': ''}, ensure_ascii=False)}\n\n"
                 elif event_type == "tool_call":
-                    tool_name = event.get("tool", "unknown")
-                    yield f"event: tool_call\ndata: {json.dumps({'content': f'调用工具: {tool_name}'}, ensure_ascii=False)}\n\n"
+                    yield f"event: tool_call\ndata: {json.dumps({k: event.get(k) for k in ('call_id', 'tool', 'args', 'content') if event.get(k) is not None}, ensure_ascii=False)}\n\n"
                 elif event_type == "tool_result":
-                    tool_name = event.get("tool", "")
-                    yield f"event: tool_result\ndata: {json.dumps({'content': f'{tool_name} 完成'}, ensure_ascii=False)}\n\n"
+                    yield f"event: tool_result\ndata: {json.dumps({k: event.get(k) for k in ('call_id', 'tool', 'result', 'rejected', 'content') if event.get(k) is not None}, ensure_ascii=False)}\n\n"
                 elif event_type == "status":
-                    # 状态事件（thinking 标签）作为心跳/提示
-                    label = event.get("label", "处理中")
-                    yield f"event: tool_call\ndata: {json.dumps({'content': label}, ensure_ascii=False)}\n\n"
+                    yield f"event: status\ndata: {json.dumps({'status': event.get('status', ''), 'label': event.get('label', '处理中')}, ensure_ascii=False)}\n\n"
+                elif event_type == "confirm_needed":
+                    yield f"event: confirm_needed\ndata: {json.dumps({k: event.get(k) for k in ('call_id', 'tool', 'args', 'reason') if event.get(k) is not None}, ensure_ascii=False)}\n\n"
+                elif event_type == "tool_blocked":
+                    yield f"event: tool_blocked\ndata: {json.dumps({k: event.get(k) for k in ('tool', 'reason') if event.get(k) is not None}, ensure_ascii=False)}\n\n"
                 elif event_type == "done":
                     yield f"event: done\ndata: {json.dumps({'content': event.get('content', '')}, ensure_ascii=False)}\n\n"
                     return

@@ -75,46 +75,53 @@ class AgentRunManager:
         history: list, user_message_id: int,
     ):
         await self._set_status(run_id, "running")
-        text_buffer = ""
+        # text 与 thinking 都是高频增量，逐 delta 写库会让一次回答产生上百条事件
+        # （每条还要开一次连接）。这里按类型分开缓冲，到阈值或遇到其他事件再落盘。
+        buffers = {"text": "", "thinking": ""}
         last_flush = asyncio.get_running_loop().time()
         terminal_event = ""
 
-        async def flush_text():
-            nonlocal text_buffer, last_flush
-            if not text_buffer:
-                return
-            # 事件持久化后由 SSE 端点按 ~0.1s 轮询批量下发，逐字切片+sleep 不会带来
-            # 更细腻的渐进渲染，只会为长回答累积明显延迟。这里整段写入即可，
-            # 仅当单段异常巨大时才切成较大块，避免单条事件过大。
-            max_event = 4000
-            if len(text_buffer) > max_event:
-                while text_buffer:
-                    chunk = text_buffer[:max_event]
-                    text_buffer = text_buffer[max_event:]
-                    await self._record_event(run_id, {"type": "text", "content": chunk})
-            else:
-                await self._record_event(run_id, {"type": "text", "content": text_buffer})
-                text_buffer = ""
+        async def flush(kind: str = ""):
+            nonlocal last_flush
+            for name in ((kind,) if kind else ("thinking", "text")):
+                pending = buffers.get(name) or ""
+                if not pending:
+                    continue
+                buffers[name] = ""
+                # 事件持久化后由 SSE 端点按 ~0.1s 轮询批量下发，逐字切片不会带来更细腻的
+                # 渐进渲染，只会为长回答累积延迟；仅当单段异常巨大时切成较大块。
+                max_event = 4000
+                while pending:
+                    chunk, pending = pending[:max_event], pending[max_event:]
+                    await self._record_event(run_id, {"type": name, "content": chunk})
             last_flush = asyncio.get_running_loop().time()
+
+        async def buffer_stream_event(event: dict) -> bool:
+            """缓冲 text/thinking 增量；返回 True 表示该事件已处理。"""
+            kind = event.get("type")
+            if kind not in buffers:
+                return False
+            buffers[kind] += event.get("content", "")
+            now = asyncio.get_running_loop().time()
+            if len(buffers[kind]) < 48 and now - last_flush < 0.12:
+                return True
+            await flush(kind)
+            return True
 
         try:
             async for event in self.agent.chat(
                 message, conversation_id, history, user_message_id=user_message_id
             ):
-                if event.get("type") == "text":
-                    text_buffer += event.get("content", "")
-                    now = asyncio.get_running_loop().time()
-                    if len(text_buffer) < 48 and now - last_flush < 0.12:
-                        continue
-                    await flush_text()
+                if await buffer_stream_event(event):
                     continue
                 if event.get("type") == "text_discard":
                     # 本轮临时正文（工具调用前言）需被丢弃：清空尚未刷新的缓冲，
                     # 再转发 text_discard 让前端清除已展示的这段临时文本。
-                    text_buffer = ""
+                    buffers["text"] = ""
+                    await flush("thinking")
                     await self._record_event(run_id, event)
                     continue
-                await flush_text()
+                await flush()
                 if event.get("type") == "confirm_needed":
                     await self._set_status(run_id, "waiting")
                 elif event.get("type") in {"text", "tool_call", "tool_result", "status"}:
@@ -126,7 +133,7 @@ class AgentRunManager:
                     await self._record_terminal_event(run_id, event, status, error)
                 else:
                     await self._record_event(run_id, event)
-            await flush_text()
+            await flush()
             if not terminal_event:
                 await self._set_status(run_id, "completed")
         except asyncio.CancelledError:

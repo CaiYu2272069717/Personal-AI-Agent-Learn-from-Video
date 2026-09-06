@@ -45,6 +45,8 @@ async def transcribe_audio(
     suffix = Path(file.filename or "audio.mp3").suffix or ".mp3"
     input_path = task_dir / f"input{suffix}"
     content = await file.read()
+    if not content:
+        raise HTTPException(400, "上传文件为空")
     input_path.write_bytes(content)
 
     # 如果是视频格式，先提取音频
@@ -54,15 +56,22 @@ async def transcribe_audio(
         audio_path = task_dir / "audio.mp3"
         await extract_audio(input_path, audio_path)
 
-    # 分段
-    segments = await split_audio(audio_path, task_dir / "segments")
+    try:
+        # 分段
+        segments = await split_audio(audio_path, task_dir / "segments")
 
-    # 转录
-    asr = ASRClient()
-    full_text = await asr.transcribe_segments(
-        [Path(s) for s in segments],
-        context=language,
-    )
+        # 转录
+        asr = ASRClient()
+        full_text = await asr.transcribe_segments(
+            [Path(s) for s in segments],
+            context=language,
+        )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        # 上游网关返回 HTML/纯文本、ffmpeg 缺失或解码异常时，前端仍需要一条
+        # 可读的 JSON 错误，而不是纯文本 500。
+        raise HTTPException(502, f"语音转文字失败: {type(exc).__name__}: {exc}") from exc
 
     # 保存结果
     output_path = task_dir / "transcript.txt"
@@ -264,7 +273,10 @@ async def extract_audio_tool(
         raise HTTPException(400, "请上传视频文件或提供视频URL")
 
     audio_path = task_dir / "output.mp3"
-    await extract_audio(video_path, audio_path)
+    try:
+        await extract_audio(video_path, audio_path)
+    except Exception as exc:
+        raise HTTPException(502, f"音频提取失败: {type(exc).__name__}: {exc}") from exc
 
     return {
         "task_id": task_id,
