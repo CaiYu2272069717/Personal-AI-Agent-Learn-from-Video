@@ -576,7 +576,7 @@ function submitAdd() {
   const msg = currentTab === 'mcp'
     ? '请帮我安装这个 MCP 服务器到 mcp_config.json 并连接：\n' + input
     : '请帮我安装这个 Skill 到 skills/ 目录：\n' + input;
-  window.location.href = '/?prefill=' + encodeURIComponent(msg);
+  window.location.href = '/chat?prefill=' + encodeURIComponent(msg);
 }
 </script>
 {% endblock %}

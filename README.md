@@ -40,6 +40,7 @@
 - Python 3.13
 - FFmpeg，并确保 `ffmpeg` 和 `ffprobe` 可从命令行调用
 - Git
+- Node.js/npm 与 uv（可选，用于启动 MCP 示例里的 `npx` / `uvx` 服务器）
 
 ### 2. 克隆并安装依赖
 
@@ -128,11 +129,15 @@ Agent 除内置工具外，支持两种可插拔扩展方式。
   "mcpServers": {
     "my-server": {
       "command": "npx",
-      "args": ["-y", "@example/mcp-server"]
+      "args": ["-y", "mcp-fetch-server"],
+      "startupTimeout": 120,
+      "toolListTimeout": 30
     }
   }
 }
 ```
+
+MCP stdio 传输使用 JSONL 格式的 JSON-RPC，客户端会按请求 `id` 匹配响应，并跳过服务器先发来的 notification 或日志行。`startupTimeout` 默认 120 秒，适合 `npx`/`uvx` 第一次下载依赖；`toolListTimeout` 默认 30 秒。扩展页支持从 `mcp_config.json` 热重载，Agent 也提供 `add_mcp_server` 工具用于注册并立即连接新服务器。
 
 ### Skill 扩展
 

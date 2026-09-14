@@ -2,13 +2,31 @@
   "mcpServers": {
     "filesystem": {
       "command": "npx",
-      "args": ["-y", "@modelcontextprotocol/server-filesystem", "./"],
+      "args": [
+        "-y",
+        "@modelcontextprotocol/server-filesystem",
+        "./"
+      ],
       "transport": "stdio",
       "env": {}
     },
     "fetch": {
       "command": "npx",
-      "args": ["-y", "@modelcontextprotocol/server-fetch"],
+      "args": [
+        "-y",
+        "mcp-fetch-server"
+      ],
+      "transport": "stdio",
+      "env": {},
+      "startupTimeout": 120
+    },
+    "word-document-server": {
+      "command": "uvx",
+      "args": [
+        "--from",
+        "office-word-mcp-server",
+        "word_mcp_server.exe"
+      ],
       "transport": "stdio",
       "env": {}
     }

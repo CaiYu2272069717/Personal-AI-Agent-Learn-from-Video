@@ -49,6 +49,29 @@ def _decode_process_output(raw) -> str:
     return raw.decode("utf-8", errors="replace")
 
 
+def _kill_process_tree(process: subprocess.Popen) -> None:
+    """杀掉 shell 及其全部子进程。
+
+    Windows 下 subprocess.run(timeout=...) 只杀 cmd.exe，不杀它拉起的 python/node
+    等子进程；子进程握着 stdout/stderr 管道，导致后续 communicate() 永久阻塞。
+    taskkill /T 按进程树终止，POSIX 用 killpg。
+    """
+    if process.poll() is not None:
+        return
+    if os.name == "nt":
+        subprocess.run(
+            ["taskkill", "/F", "/T", "/PID", str(process.pid)],
+            capture_output=True,
+            timeout=10,
+        )
+    else:
+        try:
+            import signal
+            os.killpg(os.getpgid(process.pid), signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, OSError):
+            process.kill()
+
+
 def infer_explicit_tool_name(user_message: str) -> Optional[str]:
     """从用户明确的动作词推断首轮工具。
 
@@ -564,6 +587,24 @@ class ToolRegistry:
             handler=self._tool_ocr_image,
         ))
 
+        # --- add_mcp_server ---
+        self.register(ToolDef(
+            name="add_mcp_server",
+            description="向 mcp_config.json 注册 MCP 服务器并立即热连接，无需重启",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string", "description": "服务器名"},
+                    "command": {"type": "string", "description": "启动命令"},
+                    "args": {"type": "array", "items": {"type": "string"}, "description": "参数列表"},
+                    "env": {"type": "object", "description": "环境变量（可选）"},
+                },
+                "required": ["name", "command", "args"],
+            },
+            risk_level="medium",
+            handler=self._tool_add_mcp_server,
+        ))
+
     # === 工具实现 ===
 
     async def _tool_search_knowledge(self, query: str, top_k: int = 5) -> str:
@@ -696,19 +737,22 @@ class ToolRegistry:
                     "3) 纯计算或数据处理改用 run_python_sandbox。"
                 ),
             }, ensure_ascii=False)
+        process = None
         try:
-            result = await asyncio.to_thread(
-                subprocess.run,
-                command,
-                shell=True,
-                capture_output=True,
-                timeout=timeout,
-                cwd=str(get_agent_workdir()),
-            )
-            output = _decode_process_output(result.stdout)[-3000:]
-            error = _decode_process_output(result.stderr)[-1000:]
+            popen_kwargs = {
+                "stdout": subprocess.PIPE,
+                "stderr": subprocess.PIPE,
+                "cwd": str(get_agent_workdir()),
+                "shell": True,
+            }
+            if os.name != "nt":
+                popen_kwargs["start_new_session"] = True
+            process = subprocess.Popen(command, **popen_kwargs)
+            stdout, stderr = await asyncio.to_thread(process.communicate, timeout=timeout)
+            output = _decode_process_output(stdout)[-3000:]
+            error = _decode_process_output(stderr)[-1000:]
             return json.dumps({
-                "returncode": result.returncode,
+                "returncode": process.returncode,
                 "stdout": output,
                 "stderr": error,
                 **(
@@ -717,8 +761,23 @@ class ToolRegistry:
                 ),
             }, ensure_ascii=False)
         except subprocess.TimeoutExpired:
-            return json.dumps({"error": f"命令超时（{timeout}s）"}, ensure_ascii=False)
+            _kill_process_tree(process)
+            # 杀掉进程树后管道会被释放，再读一次已产生的输出；读不到就放弃。
+            try:
+                stdout, stderr = await asyncio.wait_for(
+                    asyncio.to_thread(process.communicate), timeout=10
+                )
+            except Exception:
+                stdout, stderr = b"", b""
+            return json.dumps({
+                "error": f"命令超时（{timeout}s），已终止整个进程树",
+                "returncode": process.returncode,
+                "stdout": _decode_process_output(stdout)[-3000:],
+                "stderr": _decode_process_output(stderr)[-1000:],
+            }, ensure_ascii=False)
         except Exception as e:
+            if process is not None:
+                _kill_process_tree(process)
             return json.dumps({"error": str(e)}, ensure_ascii=False)
 
     async def _tool_run_python_sandbox(self, code: str, timeout: int = 8) -> str:
@@ -759,3 +818,42 @@ class ToolRegistry:
         from ..ocr import ocr_image
         text = await ocr_image(path_or_url)
         return text
+
+    async def _tool_add_mcp_server(self, name: str, command: str, args: list, env: dict = None) -> str:
+        """注册 MCP 服务器到配置文件并热连接。"""
+        from ..config import BASE_DIR
+        config_path = BASE_DIR / "mcp_config.json"
+        server_conf = {"command": command, "args": args, "transport": "stdio", "env": env or {}}
+
+        # 写入配置文件（保留已有服务器）
+        try:
+            if config_path.exists():
+                with open(config_path, "r", encoding="utf-8") as f:
+                    config_data = json.load(f)
+            else:
+                config_data = {"mcpServers": {}}
+            config_data.setdefault("mcpServers", {})[name] = server_conf
+            with open(config_path, "w", encoding="utf-8") as f:
+                json.dump(config_data, f, ensure_ascii=False, indent=2)
+        except Exception as e:
+            return json.dumps({"error": f"写入 mcp_config.json 失败: {e}"}, ensure_ascii=False)
+
+        # 热连接
+        if not self._mcp_manager:
+            return json.dumps({"error": "MCP 管理器未初始化，请重启应用后重试"}, ensure_ascii=False)
+        try:
+            success = await self._mcp_manager.connect_server(name, server_conf)
+        except Exception as e:
+            return json.dumps({"error": f"连接 MCP 服务器失败: {e}"}, ensure_ascii=False)
+        if not success:
+            return json.dumps({"error": f"MCP 服务器 {name} 连接失败，请检查命令和参数"}, ensure_ascii=False)
+
+        # 刷新工具注册表
+        self.set_mcp_manager(self._mcp_manager)
+        tools = [t.name for t in self._mcp_manager.get_all_tools() if t.server_name == name]
+        return json.dumps({
+            "status": "ok",
+            "server": name,
+            "tools": tools,
+            "message": f"MCP 服务器 {name} 已连接，发现 {len(tools)} 个工具",
+        }, ensure_ascii=False)

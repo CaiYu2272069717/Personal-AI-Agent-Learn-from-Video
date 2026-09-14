@@ -84,6 +84,8 @@ CREATE TABLE IF NOT EXISTS messages (
     role TEXT NOT NULL DEFAULT 'user',  -- user/assistant/system/tool
     content TEXT DEFAULT '',
     tool_calls_json TEXT DEFAULT '',
+    tool_call_id TEXT DEFAULT '',
+    name TEXT DEFAULT '',
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE CASCADE
 );
@@ -242,6 +244,13 @@ async def init_db() -> None:
             "CREATE INDEX IF NOT EXISTS idx_snapshots_turn "
             "ON snapshots(conversation_id, turn_index, file_path)"
         )
+        # 旧库 messages 表缺 tool 上下文列，补上后跨轮才能重建完整 tool-call 链。
+        cursor = await db.execute("PRAGMA table_info(messages)")
+        columns = {row[1] for row in await cursor.fetchall()}
+        if "tool_call_id" not in columns:
+            await db.execute("ALTER TABLE messages ADD COLUMN tool_call_id TEXT DEFAULT ''")
+        if "name" not in columns:
+            await db.execute("ALTER TABLE messages ADD COLUMN name TEXT DEFAULT ''")
         await db.commit()
 
 

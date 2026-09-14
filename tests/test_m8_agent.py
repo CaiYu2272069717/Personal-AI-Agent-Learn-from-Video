@@ -323,9 +323,12 @@ async def test_glob_files_supports_nested_patterns(tmp_path):
     assert any(name.endswith(".py") for name in fallback)
 
 
-def test_readonly_paths_fall_back_to_project_root():
+def test_readonly_paths_fall_back_to_project_root(monkeypatch):
     """只读工具的相对路径在工作目录未命中时应回退到项目根。"""
     from src.config import BASE_DIR, resolve_agent_path, resolve_existing_agent_path
+    from src.config import get_config
+    # 测试必须不受本机 working_dir 配置影响（默认 workspace/）。
+    monkeypatch.setattr(get_config().agent_permission, "working_dir", "")
 
     # src/agent 只存在于项目根，不在 workspace 下。
     assert resolve_existing_agent_path("src/agent") == (BASE_DIR / "src" / "agent").resolve()

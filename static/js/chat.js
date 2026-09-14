@@ -18,6 +18,15 @@ const $ = id => document.getElementById(id);
 
 /* ====== Init ====== */
 document.addEventListener('DOMContentLoaded', () => {
+    // 扩展页 "通过 Agent 添加" 的 prefill：放在最前面，后续初始化出错也不影响填充
+    const params = new URLSearchParams(window.location.search);
+    const prefill = params.get('prefill');
+    if (prefill) {
+        $('chat-input').value = prefill;
+        autoResize();
+        window.history.replaceState({}, '', '/chat');
+        $('chat-input').focus();
+    }
     // 缓存 welcome HTML（只在首次加载时保存，后续不会丢失）
     const welcomeEl = $('chat-welcome');
     if (welcomeEl) welcomeHtmlCache = welcomeEl.outerHTML;

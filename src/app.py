@@ -46,8 +46,9 @@ async def lifespan(app: FastAPI):
     # 注入到 Agent
     from .routes.agent_router import get_agent
     agent = get_agent()
-    if mcp_manager.connected_servers:
-        agent.tool_registry.set_mcp_manager(mcp_manager)
+    # 无论当前是否有已连接的服务器，都注入管理器；
+    # 否则 add_mcp_server 热添加时找不到管理器。
+    agent.tool_registry.set_mcp_manager(mcp_manager)
     if skill_manager.list_skills():
         agent.tool_registry.set_skill_manager(skill_manager)
         agent.set_skill_manager(skill_manager)

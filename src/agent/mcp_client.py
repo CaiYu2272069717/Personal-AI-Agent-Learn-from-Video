@@ -10,6 +10,9 @@ import asyncio
 import logging
 import os
 import subprocess
+import shutil
+import threading
+from collections import deque
 from typing import Any, Optional
 from dataclasses import dataclass, field
 
@@ -39,6 +42,8 @@ class MCPServerConfig:
     env: dict = field(default_factory=dict)
     transport: str = "stdio"  # "stdio" 或 "sse"
     url: Optional[str] = None  # SSE 模式下的 URL
+    startup_timeout: float = 120.0
+    tool_list_timeout: float = 30.0
 
 
 class MCPConnection:
@@ -60,6 +65,8 @@ class MCPConnection:
         self._tools: list = []
         self._initialized = False
         self._lock = asyncio.Lock()
+        self._stderr_tail: deque = deque(maxlen=20)
+        self._stderr_thread: Optional[threading.Thread] = None
 
     async def connect(self) -> bool:
         """启动 MCP 服务器进程并完成初始化握手"""
@@ -68,35 +75,51 @@ class MCPConnection:
             env = os.environ.copy()
             env.update(self.config.env)
 
-            # 启动子进程
+            # Windows 下 Popen 不搜 .cmd/.bat（npx 实际是 npx.cmd），shutil.which 能找到
+            resolved_command = shutil.which(self.config.command) or self.config.command
             self.process = subprocess.Popen(
-                [self.config.command] + self.config.args,
+                [resolved_command] + self.config.args,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 env=env,
-                bufsize=0,
             )
 
+            self._start_stderr_reader()
+
             # 发送 initialize 请求
-            init_result = await self._send_request("initialize", {
-                "protocolVersion": "2024-11-05",
-                "capabilities": {},
-                "clientInfo": {
-                    "name": "learn-agent",
-                    "version": "1.0.0"
-                }
-            })
+            # 握手加超时，防止子进程启动后不响应导致事件循环永久阻塞
+            init_result = await asyncio.wait_for(
+                self._send_request("initialize", {
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": {},
+                    "clientInfo": {
+                        "name": "learn-agent",
+                        "version": "1.0.0"
+                    }
+                }),
+                timeout=self.config.startup_timeout,
+            )
 
             if init_result is None:
                 logger.error(f"MCP 服务器 {self.config.name} 初始化失败")
+                self._log_stderr_tail()
+                await self.disconnect()
                 return False
 
             # 发送 initialized 通知
             await self._send_notification("notifications/initialized", {})
 
             # 获取工具列表
-            await self._fetch_tools()
+            tools_loaded = await asyncio.wait_for(
+                self._fetch_tools(),
+                timeout=self.config.tool_list_timeout
+            )
+            if not tools_loaded:
+                logger.error(f"MCP 服务器 {self.config.name} 工具列表初始化失败")
+                self._log_stderr_tail()
+                await self.disconnect()
+                return False
 
             self._initialized = True
             logger.info(
@@ -107,19 +130,85 @@ class MCPConnection:
 
         except Exception as e:
             logger.error(f"连接 MCP 服务器 {self.config.name} 失败: {e}")
+            reason = (
+                f"握手超时（{self.config.startup_timeout:g}s），命令: "
+                f"{self.config.command} {self.config.args}"
+                if isinstance(e, (asyncio.TimeoutError, TimeoutError))
+                else str(e) or type(e).__name__
+            )
+            logger.error(f"连接 MCP 服务器 {self.config.name} 失败: {reason}")
+            self._log_stderr_tail()
             await self.disconnect()
             return False
 
     async def disconnect(self):
         """断开连接，终止子进程"""
-        if self.process:
+        process = self.process
+        if process:
             try:
-                self.process.terminate()
-                self.process.wait(timeout=5)
+                if process.poll() is None:
+                    if os.name == "nt":
+                        # npx/uvx 会再拉起真实 server 子进程，必须杀整个进程树
+                        subprocess.run(
+                            ["taskkill", "/F", "/T", "/PID", str(process.pid)],
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            check=False,
+                        )
+                    else:
+                        process.terminate()
+                process.wait(timeout=5)
             except Exception:
-                self.process.kill()
+                try:
+                    process.kill()
+                    process.wait(timeout=5)
+                except Exception:
+                    pass
+            for stream in (process.stdin, process.stdout, process.stderr):
+                if stream:
+                    try:
+                        stream.close()
+                    except Exception:
+                        pass
             self.process = None
+
+        stderr_thread = self._stderr_thread
+        if stderr_thread and stderr_thread.is_alive():
+            stderr_thread.join(timeout=1)
+        self._stderr_thread = None
         self._initialized = False
+
+    def _start_stderr_reader(self):
+        process = self.process
+        if not process or not process.stderr:
+            return
+        thread = threading.Thread(
+            target=self._read_stderr_sync,
+            args=(process,),
+            name=f"mcp-{self.config.name}-stderr",
+            daemon=True,
+        )
+        self._stderr_thread = thread
+        thread.start()
+
+    def _read_stderr_sync(self, process: subprocess.Popen):
+        try:
+            while True:
+                line = process.stderr.readline()
+                if not line:
+                    break
+                text = line.decode("utf-8", errors="replace").strip()
+                if text:
+                    self._stderr_tail.append(text)
+                    logger.debug(f"[{self.config.name}] {text}")
+        except Exception as e:
+            logger.debug(f"读取 MCP stderr 失败 [{self.config.name}]: {e}")
+
+    def _log_stderr_tail(self):
+        if not self._stderr_tail:
+            return
+        tail = "\n".join(self._stderr_tail)
+        logger.error(f"MCP 服务器 {self.config.name} stderr 尾部日志:\n{tail}")
 
     async def call_tool(self, tool_name: str, arguments: dict) -> Any:
         """
@@ -177,16 +266,19 @@ class MCPConnection:
     async def _fetch_tools(self):
         """从服务器获取工具列表"""
         result = await self._send_request("tools/list", {})
-        if result and "tools" in result:
-            self._tools = [
-                MCPTool(
-                    name=t["name"],
-                    description=t.get("description", ""),
-                    input_schema=t.get("inputSchema", {}),
-                    server_name=self.config.name
-                )
-                for t in result["tools"]
-            ]
+        if not result or "tools" not in result:
+            return False
+
+        self._tools = [
+            MCPTool(
+                name=t["name"],
+                description=t.get("description", ""),
+                input_schema=t.get("inputSchema", {}),
+                server_name=self.config.name
+            )
+            for t in result["tools"]
+        ]
+        return True
 
     async def _send_request(self, method: str, params: dict) -> Optional[dict]:
         """发送 JSON-RPC 请求并等待响应"""
@@ -202,12 +294,13 @@ class MCPConnection:
 
     async def _send_notification(self, method: str, params: dict):
         """发送 JSON-RPC 通知（不需要响应）"""
-        notification = {
-            "jsonrpc": "2.0",
-            "method": method,
-            "params": params
-        }
-        await self._write_message(notification)
+        async with self._lock:
+            notification = {
+                "jsonrpc": "2.0",
+                "method": method,
+                "params": params
+            }
+            await self._write_message(notification)
 
     async def _communicate(self, request: dict) -> Optional[dict]:
         """写入请求并读取响应"""
@@ -216,7 +309,20 @@ class MCPConnection:
 
         try:
             await self._write_message(request)
-            response = await self._read_message()
+            request_id = request.get("id")
+
+            while True:
+                response = await self._read_message()
+                if response is None:
+                    return None
+                # 服务器可能先发 notification/log，不能把它当成当前请求的响应
+                if "id" not in response:
+                    logger.debug(f"[{self.config.name}] 跳过 MCP notification: {response.get('method')}")
+                    continue
+                if response.get("id") != request_id:
+                    logger.debug(f"[{self.config.name}] 跳过不匹配的 MCP 响应 id: {response.get('id')}")
+                    continue
+                break
 
             if response and "error" in response:
                 logger.error(
@@ -232,43 +338,43 @@ class MCPConnection:
             return None
 
     async def _write_message(self, message: dict):
-        """写入一条 JSON-RPC 消息（Content-Length 头 + JSON 体）"""
-        body = json.dumps(message).encode("utf-8")
-        header = f"Content-Length: {len(body)}\r\n\r\n".encode("utf-8")
-        self.process.stdin.write(header + body)
-        self.process.stdin.flush()
+        """写入一条 JSONL 格式的 JSON-RPC 消息（MCP stdio 协议）。"""
+        await asyncio.to_thread(self._write_message_sync, message)
+
+    def _write_message_sync(self, message: dict):
+        process = self.process  # 局部引用，避免 disconnect 后的竞态
+        if not process or not process.stdin:
+            return
+        # MCP stdio 用换行分隔 JSON（JSONL），不是 LSP 的 Content-Length 帧
+        body = (json.dumps(message, separators=(",", ":")) + "\n").encode("utf-8")
+        process.stdin.write(body)
+        process.stdin.flush()
 
     async def _read_message(self) -> Optional[dict]:
-        """读取一条 JSON-RPC 响应消息"""
-        try:
-            # 读取 Content-Length 头
-            header_line = b""
-            while True:
-                byte = self.process.stdout.read(1)
-                if not byte:
-                    return None
-                header_line += byte
-                if header_line.endswith(b"\r\n\r\n"):
-                    break
+        """读取一条 JSONL 格式的 JSON-RPC 响应（MCP stdio 协议）。"""
+        return await asyncio.to_thread(self._read_message_sync)
 
-            # 解析 Content-Length
-            header_str = header_line.decode("utf-8")
-            content_length = 0
-            for line in header_str.split("\r\n"):
-                if line.startswith("Content-Length:"):
-                    content_length = int(line.split(":")[1].strip())
-                    break
-
-            if content_length == 0:
-                return None
-
-            # 读取 JSON 体
-            body = self.process.stdout.read(content_length)
-            return json.loads(body.decode("utf-8"))
-
-        except Exception as e:
-            logger.error(f"读取 MCP 消息失败: {e}")
+    def _read_message_sync(self) -> Optional[dict]:
+        """同步读一行并解析 JSON，由 asyncio.to_thread 调用。"""
+        process = self.process  # 局部引用，避免 disconnect 后的竞态
+        if not process or not process.stdout:
             return None
+        while True:
+            try:
+                line = process.stdout.readline()
+                if not line:
+                    return None
+                text = line.decode("utf-8", errors="replace").strip()
+                if not text:
+                    continue
+                try:
+                    return json.loads(text)
+                except json.JSONDecodeError as e:
+                    # stdout 可能混入日志行，跳过后继续等待 JSON-RPC 消息
+                    logger.debug(f"[{self.config.name}] 跳过非 JSON 行: {e}")
+            except Exception as e:
+                logger.error(f"读取 MCP 消息失败: {e}")
+                return None
 
 
 class MCPManager:
@@ -283,6 +389,33 @@ class MCPManager:
 
     def __init__(self):
         self._connections: dict = {}
+
+
+    async def connect_server(self, name: str, server_conf: dict) -> bool:
+        """连接单个 MCP 服务器（已存在则先断开重连）。"""
+        if name in self._connections:
+            await self._connections[name].disconnect()
+            del self._connections[name]
+        config = MCPServerConfig(
+            name=name,
+            command=server_conf.get("command", ""),
+            args=server_conf.get("args", []),
+            env=server_conf.get("env", {}),
+            transport=server_conf.get("transport", "stdio"),
+            url=server_conf.get("url"),
+            startup_timeout=float(server_conf.get("startupTimeout", 120.0)),
+            tool_list_timeout=float(server_conf.get("toolListTimeout", 30.0)),
+        )
+        conn = MCPConnection(config)
+        success = await conn.connect()
+        if success:
+            self._connections[name] = conn
+        return success
+
+    async def reload_from_config(self, config_path: str) -> int:
+        """断开全部连接并按配置文件重连，用于热加载。"""
+        await self.shutdown()
+        return await self.load_from_config(config_path)
 
     async def load_from_config(self, config_path: str) -> int:
         """
@@ -316,6 +449,8 @@ class MCPManager:
                 env=server_conf.get("env", {}),
                 transport=server_conf.get("transport", "stdio"),
                 url=server_conf.get("url"),
+                startup_timeout=float(server_conf.get("startupTimeout", 120.0)),
+                tool_list_timeout=float(server_conf.get("toolListTimeout", 30.0)),
             )
 
             conn = MCPConnection(config)

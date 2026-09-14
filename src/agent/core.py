@@ -109,22 +109,65 @@ class _StreamCitationFilter:
         return output
 
 
+_TOKEN_ENCODER = None
+_TOKEN_ENCODER_LOADED = False
+
+
+def _get_token_encoder():
+    """惰性加载 tiktoken 编码器；下载或导入失败时回退到启发式估算。"""
+    global _TOKEN_ENCODER, _TOKEN_ENCODER_LOADED
+    if not _TOKEN_ENCODER_LOADED:
+        _TOKEN_ENCODER_LOADED = True
+        try:
+            import tiktoken
+            _TOKEN_ENCODER = tiktoken.get_encoding("cl100k_base")
+        except Exception:
+            _TOKEN_ENCODER = None
+    return _TOKEN_ENCODER
+
+
 def _estimate_tokens(text: str) -> int:
-    """粗略估算 token 数（中文≈1.5字/token, 英文≈4字符/token）"""
+    """优先用 tiktoken 精确计数；不可用时回退到字符启发式。"""
     if not text:
         return 0
-    # 简单混合估算
+    encoder = _get_token_encoder()
+    if encoder is not None:
+        try:
+            return len(encoder.encode(text))
+        except Exception:
+            pass
     cn_chars = sum(1 for c in text if '\u4e00' <= c <= '\u9fff')
     other_chars = len(text) - cn_chars
     return int(cn_chars * 0.7 + other_chars / 3.5)
 
 
+def _message_tokens(msg: dict) -> int:
+    """单条消息的 token 开销，含 tool_calls 参数。"""
+    content = msg.get("content", "") or ""
+    tokens = _estimate_tokens(content) if isinstance(content, str) else 0
+    for call in msg.get("tool_calls") or []:
+        arguments = ((call or {}).get("function") or {}).get("arguments") or ""
+        tokens += _estimate_tokens(arguments) if isinstance(arguments, str) else 0
+    return tokens
+
+
+MAX_TOOL_RESULT_CHARS = 10000
+
+
+def _cap_tool_result(result: str, max_chars: int = MAX_TOOL_RESULT_CHARS) -> str:
+    """限制送入模型上下文的工具结果长度，避免单个工具吃光预算。"""
+    if not isinstance(result, str) or len(result) <= max_chars:
+        return result
+    return result[:max_chars] + f"\n... (工具结果过长，已截断，原始长度 {len(result)} 字符)"
+
+
 def _truncate_history(messages: list, max_tokens: int) -> list:
     """截断历史消息以控制上下文窗口大小。
 
-    保留 system prompt 与最近消息；切点不能落在 assistant.tool_calls 与对应 tool
-    结果之间，否则上游会因 tool_call_id 对不上而整体报错（实测为
-    TOOL_USE_RESULT_MISMATCH）。
+    保留 system prompt、第一条用户消息（任务锚点）与最近消息。多步工具任务
+    中最早的用户消息包含原始目标，优先丢弃它会直接导致模型"忘记自己要干嘛"。
+    切点不能落在 assistant.tool_calls 与对应 tool 结果之间，否则上游会因
+    tool_call_id 对不上而整体报错（实测为 TOOL_USE_RESULT_MISMATCH）。
     """
     if len(messages) <= 2:
         return messages
@@ -132,32 +175,44 @@ def _truncate_history(messages: list, max_tokens: int) -> list:
     system = messages[0]  # system prompt 始终保留
     rest = messages[1:]
 
-    total = _estimate_tokens(system.get("content", "") if isinstance(system, dict) else "")
-    keep_from = 0
+    anchor_idx = next((i for i, m in enumerate(rest) if m.get("role") == "user"), -1)
+    anchor = rest[anchor_idx] if anchor_idx >= 0 else None
 
+    total = _message_tokens(system) if isinstance(system, dict) else 0
+    if anchor is not None:
+        total += _message_tokens(anchor)
+
+    # 从最新往旧填充预算；到达锚点即停，锚点之前的消息可安全丢弃。
+    window_start = len(rest)
     for i in range(len(rest) - 1, -1, -1):
-        msg = rest[i]
-        content = msg.get("content", "") or ""
-        tokens = _estimate_tokens(content)
-        # 工具调用参数也占上下文，漏算会让预估远低于真实开销。
-        for call in msg.get("tool_calls") or []:
-            arguments = ((call or {}).get("function") or {}).get("arguments") or ""
-            tokens += _estimate_tokens(arguments)
+        if i == anchor_idx:
+            window_start = i
+            break
+        tokens = _message_tokens(rest[i])
         if total + tokens > max_tokens:
-            keep_from = i + 1
             break
         total += tokens
+        window_start = i
+    else:
+        window_start = 0
 
-    keep_from = _shift_past_orphan_tool_results(rest, keep_from)
-    if keep_from >= len(rest):
+    window_start = _shift_past_orphan_tool_results(rest, window_start)
+    if window_start >= len(rest):
         # 宁可超出预算，也不能把最后一轮对话全删掉。
-        keep_from = _shift_past_orphan_tool_results(rest, max(0, len(rest) - 1))
+        window_start = _shift_past_orphan_tool_results(rest, max(0, len(rest) - 1))
 
-    truncated = [system] + rest[keep_from:]
-    if keep_from > 0:
+    kept = rest[window_start:]
+    dropped = window_start
+    if anchor is not None and anchor_idx < window_start:
+        # 预算在到达锚点前就耗尽：把锚点单独保留，避免任务目标被截掉。
+        kept = [anchor] + kept
+        dropped = window_start - 1
+
+    truncated = [system] + kept
+    if dropped > 0:
         truncated.insert(1, {
             "role": "system",
-            "content": f"[注意：早期 {keep_from} 条消息已被截断以控制上下文长度]",
+            "content": f"[注意：早期 {dropped} 条消息已被截断以控制上下文长度]",
         })
     return truncated
 
@@ -305,6 +360,7 @@ class AgentCore:
 - 联网搜索必须调用 `web_search` 工具，不要假设环境缺少搜索能力，也不要用模型先验知识代替实时搜索
 - 抓取网页正文必须调用 `web_fetch` 工具
 - 知识库检索必须调用 `search_knowledge` 或 `get_item` 工具
+- 安装 MCP 服务器时，查清启动命令后调用 `add_mcp_server` 工具完成注册和连接；不要只改 mcp_config.json 后就宣称完成，必须确认工具已连接
 - 当用户要求执行某个动作（写入/编辑/命令）时，应直接调用对应工具，不要仅在文本中描述意图
 - 工具返回错误时，先根据错误修正参数或换用合适工具；不要把“尝试过”当成“已完成”
 - 后续步骤依赖前一步结果时，必须读取真实工具结果后再继续，不要猜测文件内容、命令输出或条目 ID
@@ -360,56 +416,8 @@ class AgentCore:
         explicit_tool = None if multi_step else infer_explicit_tool_name(user_message)
         explicit_call = None if multi_step else infer_explicit_tool_call(user_message)
 
-        # 对参数完整的显式动作做确定性预执行，再让模型基于结果回答。
-        # 这同时作为 OpenAI 兼容代理忽略 tool_choice 时的兜底。
-        if explicit_call:
-            tool_name, args = explicit_call
-            call_id = f"explicit-{conversation_id}-{user_message_id or 'turn'}"
-            tool_def = self.tool_registry.get_tool(tool_name)
-            risk = tool_def.risk_level if tool_def else "safe"
-            allowed, reason = self.permission_mgr.check_tool_permission(tool_name, risk, args)
-            messages.append({
-                "role": "assistant", "content": None,
-                "tool_calls": [{
-                    "id": call_id, "type": "function",
-                    "function": {"name": tool_name, "arguments": json.dumps(args, ensure_ascii=False)},
-                }],
-            })
-            if not allowed and "永久拦截" in (reason or ""):
-                tool_result = json.dumps({"error": reason}, ensure_ascii=False)
-                yield {"type": "tool_blocked", "tool": tool_name, "reason": reason}
-            else:
-                approved = allowed
-                confirm_timeout = False
-                if not allowed:
-                    waiter = asyncio.get_running_loop().create_future()
-                    self._pending_confirmations[call_id] = waiter
-                    yield {
-                        "type": "confirm_needed", "call_id": call_id,
-                        "tool": tool_name, "args": args, "reason": reason,
-                    }
-                    try:
-                        approved = await asyncio.wait_for(waiter, timeout=300)
-                    except asyncio.TimeoutError:
-                        approved = False
-                        confirm_timeout = True
-                    finally:
-                        self._pending_confirmations.pop(call_id, None)
-                if approved:
-                    yield {"type": "tool_call", "call_id": call_id, "tool": tool_name, "args": args}
-                    tool_result = await self.tool_registry.execute(
-                        tool_name, args, conversation_id, user_message_id
-                    )
-                elif confirm_timeout:
-                    tool_result = json.dumps({"error": "操作确认超时（5 分钟未收到回应），已取消"}, ensure_ascii=False)
-                else:
-                    tool_result = json.dumps({"error": "用户拒绝执行此工具"}, ensure_ascii=False)
-                yield {
-                    "type": "tool_result", "call_id": call_id, "tool": tool_name,
-                    "result": tool_result[:2000], "rejected": not approved,
-                }
-            messages.append({"role": "tool", "tool_call_id": call_id, "content": tool_result})
-            explicit_tool = None
+        # 显式动作优先让模型自己调（首轮收窄工具 + tool_choice=required）；
+        # 模型没调时在循环内回退到确定性执行，兼容不支持 tool_choice 的代理。
 
         # Tool-call 循环
         max_rounds = max(1, min(config.max_tool_rounds or 10, 50))
@@ -438,8 +446,17 @@ class AgentCore:
                         request_kwargs["tool_choice"] = "required"
                 response = await client.chat.completions.create(**request_kwargs)
             except Exception as e:
-                yield {"type": "error", "content": str(e)}
-                return
+                # 部分代理不支持 tool_choice；去掉后重试一次，仍失败才报错。
+                if request_kwargs.get("tool_choice"):
+                    try:
+                        request_kwargs.pop("tool_choice", None)
+                        response = await client.chat.completions.create(**request_kwargs)
+                    except Exception as retry_error:
+                        yield {"type": "error", "content": str(retry_error)}
+                        return
+                else:
+                    yield {"type": "error", "content": str(e)}
+                    return
 
             # 流式处理响应
             full_content = ""
@@ -517,6 +534,15 @@ class AgentCore:
 
             # 检查是否有工具调用
             if not tool_calls_buffer:
+                # 首轮发过 tool_choice=required 却没调工具：代理不兼容，回退确定性路由。
+                if round_idx == 0 and explicit_call:
+                    yield {"type": "text_discard"}
+                    async for event in self._execute_explicit_fallback(
+                        explicit_call, messages, conversation_id, user_message_id
+                    ):
+                        yield event
+                    explicit_call = None
+                    continue
                 # 纯文本回复，结束
                 complete_text += full_content
                 # 保存消息
@@ -540,6 +566,7 @@ class AgentCore:
                     for tc in tool_calls_buffer
                 ],
             })
+            await self._save_structured_message(conversation_id, messages[-1])
 
             # 分类工具调用：可并发执行 vs 需要确认
             safe_calls = []
@@ -578,7 +605,9 @@ class AgentCore:
             for entry in blocked_calls:
                 tool_result = json.dumps({"error": entry["reason"]}, ensure_ascii=False)
                 yield {"type": "tool_blocked", "tool": entry["name"], "reason": entry["reason"]}
+                tool_result = _cap_tool_result(tool_result)
                 messages.append({"role": "tool", "tool_call_id": entry["call_id"], "content": tool_result})
+                await self._save_structured_message(conversation_id, messages[-1])
 
             # 并发执行安全工具
             if safe_calls:
@@ -602,7 +631,9 @@ class AgentCore:
                     else:
                         tool_result = result
                     yield {"type": "tool_result", "call_id": entry["call_id"], "tool": entry["name"], "result": tool_result[:2000]}
+                    tool_result = _cap_tool_result(tool_result)
                     messages.append({"role": "tool", "tool_call_id": entry["call_id"], "content": tool_result})
+                    await self._save_structured_message(conversation_id, messages[-1])
 
             # 需要确认的工具（顺序执行，等待确认）
             for entry in confirm_calls:
@@ -633,7 +664,9 @@ class AgentCore:
                     "type": "tool_result", "call_id": entry["call_id"], "tool": entry["name"],
                     "result": tool_result[:2000], "rejected": not approved,
                 }
+                tool_result = _cap_tool_result(tool_result)
                 messages.append({"role": "tool", "tool_call_id": entry["call_id"], "content": tool_result})
+                await self._save_structured_message(conversation_id, messages[-1])
 
             # 工具结果会让上下文快速膨胀；不控制会在后几轮被上游拒掉。
             messages = _truncate_history(messages, MAX_CONTEXT_TOKENS)
@@ -643,6 +676,88 @@ class AgentCore:
             client, config, messages, conversation_id, complete_text
         ):
             yield event
+
+    async def _execute_explicit_fallback(
+        self,
+        explicit_call: tuple,
+        messages: list,
+        conversation_id: int,
+        user_message_id: int,
+    ) -> AsyncGenerator[Dict[str, Any], None]:
+        """模型忽略 tool_choice 时的确定性兜底：直接执行工具并把结果回灌。"""
+        tool_name, args = explicit_call
+        call_id = f"explicit-{conversation_id}-{user_message_id or 'turn'}"
+        tool_def = self.tool_registry.get_tool(tool_name)
+        risk = tool_def.risk_level if tool_def else "safe"
+        allowed, reason = self.permission_mgr.check_tool_permission(tool_name, risk, args)
+
+        assistant_msg = {
+            "role": "assistant", "content": None,
+            "tool_calls": [{
+                "id": call_id, "type": "function",
+                "function": {"name": tool_name, "arguments": json.dumps(args, ensure_ascii=False)},
+            }],
+        }
+        messages.append(assistant_msg)
+        await self._save_structured_message(conversation_id, assistant_msg)
+
+        if not allowed and "永久拦截" in (reason or ""):
+            tool_result = json.dumps({"error": reason}, ensure_ascii=False)
+            yield {"type": "tool_blocked", "tool": tool_name, "reason": reason}
+        else:
+            approved = allowed
+            confirm_timeout = False
+            if not allowed:
+                waiter = asyncio.get_running_loop().create_future()
+                self._pending_confirmations[call_id] = waiter
+                yield {
+                    "type": "confirm_needed", "call_id": call_id,
+                    "tool": tool_name, "args": args, "reason": reason,
+                }
+                try:
+                    approved = await asyncio.wait_for(waiter, timeout=300)
+                except asyncio.TimeoutError:
+                    approved = False
+                    confirm_timeout = True
+                finally:
+                    self._pending_confirmations.pop(call_id, None)
+            if approved:
+                yield {"type": "tool_call", "call_id": call_id, "tool": tool_name, "args": args}
+                tool_result = await self.tool_registry.execute(
+                    tool_name, args, conversation_id, user_message_id
+                )
+            elif confirm_timeout:
+                tool_result = json.dumps({"error": "操作确认超时（5 分钟未收到回应），已取消"}, ensure_ascii=False)
+            else:
+                tool_result = json.dumps({"error": "用户拒绝执行此工具"}, ensure_ascii=False)
+            yield {
+                "type": "tool_result", "call_id": call_id, "tool": tool_name,
+                "result": tool_result[:2000], "rejected": not approved,
+            }
+
+        tool_result = _cap_tool_result(tool_result)
+        tool_msg = {"role": "tool", "tool_call_id": call_id, "content": tool_result}
+        messages.append(tool_msg)
+        await self._save_structured_message(conversation_id, tool_msg)
+
+    async def _save_structured_message(self, conversation_id: int, message: dict) -> None:
+        """把含 tool_calls / tool_call_id 的消息完整落库，跨轮重建上下文用。"""
+        if not conversation_id:
+            return
+        role = message.get("role", "")
+        content = message.get("content") or ""
+        tool_calls_json = ""
+        if message.get("tool_calls"):
+            tool_calls_json = json.dumps(message["tool_calls"], ensure_ascii=False)
+        tool_call_id = message.get("tool_call_id", "")
+        name = message.get("name", "")
+        async with Database() as db:
+            await db.execute(
+                "INSERT INTO messages (conversation_id, role, content, tool_calls_json, tool_call_id, name) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (conversation_id, role, content, tool_calls_json, tool_call_id, name),
+            )
+            await db.commit()
 
     async def _final_answer_without_tools(
         self, client, config, messages: list, conversation_id: int, complete_text: str

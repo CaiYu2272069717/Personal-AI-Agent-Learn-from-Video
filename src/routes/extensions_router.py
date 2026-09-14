@@ -65,6 +65,21 @@ async def get_extensions_status(request: Request):
     }
 
 
+@router.post("/mcp/reload")
+async def reload_mcp(request: Request):
+    """按 mcp_config.json 重连全部 MCP 服务器，用于热加载。"""
+    mcp_manager = getattr(request.app.state, "mcp_manager", None)
+    if not mcp_manager:
+        return {"error": "MCP 管理器未初始化"}
+    config = get_config()
+    config_path = config.mcp.config_path or str(BASE_DIR / "mcp_config.json")
+    connected = await mcp_manager.reload_from_config(config_path)
+    if connected > 0:
+        from .agent_router import get_agent
+        agent = get_agent()
+        agent.tool_registry.set_mcp_manager(mcp_manager)
+    return {"status": "ok", "connected": connected, "servers": mcp_manager.connected_servers}
+
 @router.get("/skills")
 async def list_skills_brief(request: Request):
     """

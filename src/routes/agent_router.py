@@ -151,10 +151,23 @@ async def chat(req: ChatRequest):
             conv_id = cursor.lastrowid
 
         cursor = await db.execute(
-            "SELECT role, content FROM messages WHERE conversation_id = ? ORDER BY id",
+            "SELECT role, content, tool_calls_json, tool_call_id, name "
+            "FROM messages WHERE conversation_id = ? ORDER BY id",
             (conv_id,),
         )
-        history = [{"role": row[0], "content": row[1]} for row in await cursor.fetchall()]
+        # 重建完整上下文：含 tool_calls 与工具结果，跨轮不再丢失工具链。
+        history = []
+        for role, content, tool_calls_json, tool_call_id, name in await cursor.fetchall():
+            if role == "assistant" and tool_calls_json:
+                try:
+                    tool_calls = json.loads(tool_calls_json)
+                except json.JSONDecodeError:
+                    tool_calls = []
+                history.append({"role": "assistant", "content": content or None, "tool_calls": tool_calls})
+            elif role == "tool":
+                history.append({"role": "tool", "tool_call_id": tool_call_id, "content": content})
+            else:
+                history.append({"role": role, "content": content})
         cursor = await db.execute(
             "INSERT INTO messages (conversation_id, role, content) VALUES (?, 'user', ?)",
             (conv_id, req.message),
@@ -314,6 +327,11 @@ async def get_messages(conv_id: int):
     pending_trace = None
     for row in rows:
         message = dict(row)
+        # tool 消息与空 assistant（只有 tool_calls）是给模型重建上下文用的，不展示。
+        if message["role"] == "tool":
+            continue
+        if message["role"] == "assistant" and not (message.get("content") or "").strip():
+            continue
         if message["role"] == "user":
             pending_trace = traces.get(message["id"])
         elif message["role"] == "assistant" and pending_trace:
