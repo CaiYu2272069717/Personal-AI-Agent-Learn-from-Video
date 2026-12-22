@@ -29,6 +29,38 @@
       ],
       "transport": "stdio",
       "env": {}
+    },
+    "playwright": {
+      "command": "cmd.exe",
+      "args": [
+        "/d",
+        "/c",
+        "npx.cmd",
+        "-y",
+        "@playwright/mcp@latest",
+        "--extension",
+        "--background"
+      ],
+      "transport": "stdio",
+      "env": {
+        "PLAYWRIGHT_MCP_EXTENSION_TOKEN": "{file:~/AppData/Local/opencode/secrets/playwright-extension-token}"
+      },
+      "startupTimeout": 120
+    },
+    "windows-mcp": {
+      "command": "uvx",
+      "args": [
+        "windows-mcp",
+        "serve",
+        "--exclude-tools",
+        "PowerShell,Registry,FileSystem,Process"
+      ],
+      "transport": "stdio",
+      "env": {
+        "ANONYMIZED_TELEMETRY": "false"
+      },
+      "protocol": "2026-07-28",
+      "startupTimeout": 120
     }
   }
 }

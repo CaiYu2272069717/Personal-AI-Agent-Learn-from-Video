@@ -74,6 +74,7 @@ CREATE INDEX IF NOT EXISTS idx_chunks_item ON chunks(item_id);
 CREATE TABLE IF NOT EXISTS conversations (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     title TEXT DEFAULT '',
+    working_dir TEXT DEFAULT '',
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
 
@@ -251,6 +252,11 @@ async def init_db() -> None:
             await db.execute("ALTER TABLE messages ADD COLUMN tool_call_id TEXT DEFAULT ''")
         if "name" not in columns:
             await db.execute("ALTER TABLE messages ADD COLUMN name TEXT DEFAULT ''")
+        # 旧库 conversations 表补齐 working_dir 列，用于按工作目录分组历史会话
+        cursor = await db.execute("PRAGMA table_info(conversations)")
+        conv_cols = {row[1] for row in await cursor.fetchall()}
+        if "working_dir" not in conv_cols:
+            await db.execute("ALTER TABLE conversations ADD COLUMN working_dir TEXT DEFAULT ''")
         await db.commit()
 
 

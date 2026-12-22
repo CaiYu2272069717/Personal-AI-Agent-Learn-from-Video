@@ -33,6 +33,21 @@ class MCPTool:
         return f"mcp__{self.server_name}__{self.name}"
 
 
+def _resolve_env_value(value: Any) -> str:
+    """解析 MCP 环境变量值，兼容 OpenCode 的 {file:<path>} 密钥文件引用。"""
+    text = str(value)
+    if text.startswith("{file:") and text.endswith("}"):
+        raw_path = text[6:-1].strip()
+        expanded = os.path.expanduser(raw_path)
+        try:
+            with open(expanded, "r", encoding="utf-8") as f:
+                return f.read().strip()
+        except OSError as exc:
+            logger.warning(f"读取 MCP 环境变量文件失败 ({expanded}): {exc}")
+            return ""
+    return text
+
+
 @dataclass
 class MCPServerConfig:
     """单个 MCP 服务器的配置"""
@@ -42,6 +57,7 @@ class MCPServerConfig:
     env: dict = field(default_factory=dict)
     transport: str = "stdio"  # "stdio" 或 "sse"
     url: Optional[str] = None  # SSE 模式下的 URL
+    protocol_version: str = "2024-11-05"
     startup_timeout: float = 120.0
     tool_list_timeout: float = 30.0
 
@@ -71,9 +87,12 @@ class MCPConnection:
     async def connect(self) -> bool:
         """启动 MCP 服务器进程并完成初始化握手"""
         try:
-            # 合并环境变量
+            # 合并环境变量（支持 {file:...} 密钥文件引用）
             env = os.environ.copy()
-            env.update(self.config.env)
+            for k, v in (self.config.env or {}).items():
+                resolved_val = _resolve_env_value(v)
+                if resolved_val != "" or not str(v).startswith("{file:"):
+                    env[k] = resolved_val
 
             # Windows 下 Popen 不搜 .cmd/.bat（npx 实际是 npx.cmd），shutil.which 能找到
             resolved_command = shutil.which(self.config.command) or self.config.command
@@ -91,7 +110,7 @@ class MCPConnection:
             # 握手加超时，防止子进程启动后不响应导致事件循环永久阻塞
             init_result = await asyncio.wait_for(
                 self._send_request("initialize", {
-                    "protocolVersion": "2024-11-05",
+                    "protocolVersion": self.config.protocol_version or "2024-11-05",
                     "capabilities": {},
                     "clientInfo": {
                         "name": "learn-agent",
@@ -403,6 +422,11 @@ class MCPManager:
             env=server_conf.get("env", {}),
             transport=server_conf.get("transport", "stdio"),
             url=server_conf.get("url"),
+            protocol_version=str(
+                server_conf.get("protocol")
+                or server_conf.get("protocolVersion")
+                or "2024-11-05"
+            ),
             startup_timeout=float(server_conf.get("startupTimeout", 120.0)),
             tool_list_timeout=float(server_conf.get("toolListTimeout", 30.0)),
         )
@@ -442,6 +466,9 @@ class MCPManager:
         connected = 0
 
         for name, server_conf in servers.items():
+            if server_conf.get("enabled") is False:
+                logger.info(f"MCP 服务器 {name} 已禁用，跳过")
+                continue
             config = MCPServerConfig(
                 name=name,
                 command=server_conf.get("command", ""),
@@ -449,6 +476,11 @@ class MCPManager:
                 env=server_conf.get("env", {}),
                 transport=server_conf.get("transport", "stdio"),
                 url=server_conf.get("url"),
+                protocol_version=str(
+                    server_conf.get("protocol")
+                    or server_conf.get("protocolVersion")
+                    or "2024-11-05"
+                ),
                 startup_timeout=float(server_conf.get("startupTimeout", 120.0)),
                 tool_list_timeout=float(server_conf.get("toolListTimeout", 30.0)),
             )

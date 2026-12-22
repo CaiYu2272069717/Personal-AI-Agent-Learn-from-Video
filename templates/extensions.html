@@ -1,6 +1,6 @@
 {% extends "base.html" %}
 {% set active_page = 'extensions' %}
-{% block title %}扩展能力 - Learn From Video{% endblock %}
+{% block title %}扩展能力 - 拾零{% endblock %}
 
 {% block head %}
 <style>
@@ -278,6 +278,50 @@
   color: var(--text-primary);
 }
 .dir-add-row input:focus { outline: none; border-color: var(--accent); }
+
+/* Subagent modal & form */
+.subagent-dialog { max-width: 580px; width: 92vw; max-height: 86vh; overflow-y: auto; }
+.subagent-field { margin-bottom: 12px; }
+.subagent-field label {
+  display: block;
+  font: 600 11.5px/1.4 var(--font-sans);
+  color: var(--text-secondary);
+  margin-bottom: 5px;
+}
+.subagent-field input[type="text"],
+.subagent-field input[type="number"],
+.subagent-field select,
+.subagent-field textarea {
+  width: 100%;
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-md, 7px);
+  padding: 8px 11px;
+  font: 400 13px/1.45 var(--font-sans);
+  color: var(--text-primary);
+  background: var(--bg-surface, #f8f5ed);
+}
+.subagent-field textarea { min-height: 88px; resize: vertical; font-family: var(--font-mono, monospace); font-size: 12.5px; }
+.subagent-field input:focus, .subagent-field select:focus, .subagent-field textarea:focus { outline: none; border-color: var(--accent); }
+.subagent-row-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.subagent-tools-grid {
+  display: flex; flex-wrap: wrap; gap: 6px;
+  padding: 8px; border: 1px solid var(--border-subtle); border-radius: var(--radius-md, 7px);
+  background: var(--bg-surface, #f8f5ed); max-height: 120px; overflow-y: auto;
+}
+.subagent-tool-chip {
+  display: inline-flex; align-items: center; gap: 5px;
+  padding: 3px 8px; border-radius: 4px;
+  border: 1px solid var(--border-default); background: var(--bg-card, #fff);
+  font: 400 11.5px/1.3 var(--font-mono, monospace); color: var(--text-secondary); cursor: pointer;
+}
+.subagent-tool-chip input { margin: 0; accent-color: var(--accent); }
+.ext-card-ops { display: inline-flex; gap: 6px; margin-left: auto; }
+.ext-card-op-btn {
+  border: 1px solid var(--border-default); background: transparent; color: var(--text-secondary);
+  border-radius: 4px; padding: 2px 7px; font: 500 11px/1.4 var(--font-sans); cursor: pointer;
+}
+.ext-card-op-btn:hover { border-color: var(--accent); color: var(--accent); }
+.ext-card-op-btn.danger:hover { border-color: #d94126; color: #d94126; }
 </style>
 {% endblock %}
 
@@ -286,18 +330,20 @@
   <div class="page-container">
     <div class="ext-page-header">
       <h1 class="page-title">扩展能力</h1>
-      <p class="page-subtitle">管理 MCP 服务器连接与 Skill 扩展插件。</p>
+      <p class="page-subtitle">管理 MCP 服务器连接、Skill 扩展插件与自定义子智能体。</p>
     </div>
 
-    <div class="ext-toolbar">
+    <div class="ext-toolbar" style="position:sticky;top:0;z-index:15;background:rgba(244,239,230,.94);backdrop-filter:blur(10px);padding:12px 0;margin-top:-4px;border-bottom:1px solid var(--border-subtle)">
       <div class="ext-toolbar-left">
         <div class="ext-tabs">
           <button class="ext-tab active" data-tab="mcp" onclick="switchTab('mcp')">MCP<span class="ext-count" id="mcp-count"></span></button>
           <button class="ext-tab" data-tab="skill" onclick="switchTab('skill')">Skill<span class="ext-count" id="skill-count"></span></button>
+          <button class="ext-tab" data-tab="subagent" onclick="switchTab('subagent')">子智能体<span class="ext-count" id="subagent-count"></span></button>
         </div>
       </div>
       <div class="ext-toolbar-right">
         <button class="btn" id="btn-dirs" style="display:none" onclick="openDirsModal()">目录管理</button>
+        <button class="btn" onclick="openImportRepoModal()">GitHub 导入</button>
         <button class="btn btn-primary" onclick="openAddDialog()">+ 添加</button>
       </div>
     </div>
@@ -321,6 +367,11 @@
         <p>点击「+ 添加」或通过「目录管理」加载。</p>
       </div>
     </div>
+
+    <!-- Subagent Tab -->
+    <div id="tab-subagent" style="display:none">
+      <div class="ext-grid" id="subagent-grid"></div>
+    </div>
   </div>
 </main>
 
@@ -329,6 +380,21 @@
   <div class="ext-dialog">
     <button class="ext-dialog-close" onclick="closeDetail()">&times;</button>
     <div id="detail-content"></div>
+  </div>
+</div>
+
+<!-- GitHub Import Modal -->
+<div class="ext-overlay" id="import-repo-modal" onclick="if(event.target===this)closeImportRepoModal()">
+  <div class="ext-dialog">
+    <button class="ext-dialog-close" onclick="closeImportRepoModal()">&times;</button>
+    <h3>从 GitHub 仓库导入扩展</h3>
+    <div class="ext-dialog-sub">AUTO-DETECT SKILL / MCP / DSH &middot; OPENCODE PLUGIN</div>
+    <p class="ext-add-hint" style="margin-top:0;margin-bottom:12px">粘贴任意 Skill、MCP Server 或 DSH / OpenCode 插件仓库链接：纯 Skill 自动安装并热加载；MCP 与第三方插件会自动拉取到工作区并唤起转化助手。</p>
+    <div class="dir-add-row" style="margin-top:0">
+      <input type="text" id="import-repo-url" placeholder="https://github.com/owner/repo">
+      <button class="btn btn-primary" id="import-repo-submit" onclick="submitImportRepo()">导入</button>
+    </div>
+    <div id="import-repo-status" class="ext-add-hint" style="margin-top:12px"></div>
   </div>
 </div>
 
@@ -361,6 +427,57 @@
     <div class="ext-add-hint">添加其他 Agent 的 skills 目录后立即加载，无需重启。</div>
   </div>
 </div>
+
+<!-- Subagent Create/Edit Modal -->
+<div class="ext-overlay" id="subagent-modal" onclick="if(event.target===this)closeSubagentModal()">
+  <div class="ext-dialog subagent-dialog">
+    <button class="ext-dialog-close" onclick="closeSubagentModal()">&times;</button>
+    <h3 id="sa-modal-title">新建自定义子智能体</h3>
+    <div class="ext-dialog-sub">CUSTOM SUBAGENT PROFILE</div>
+    <input type="hidden" id="sa-orig-id">
+    <div class="subagent-row-2">
+      <div class="subagent-field">
+        <label>名称 *</label>
+        <input type="text" id="sa-name" placeholder="如：论文精读助手">
+      </div>
+      <div class="subagent-field">
+        <label>标识 ID（留空自动生成）</label>
+        <input type="text" id="sa-id" placeholder="如：paper-reader">
+      </div>
+    </div>
+    <div class="subagent-field">
+      <label>用途描述（主 Agent 据此决定何时调用）</label>
+      <input type="text" id="sa-desc" placeholder="如：专门精读工作区 PDF / 文献笔记并提炼方法与指标">
+    </div>
+    <div class="subagent-field">
+      <label>专属系统提示词</label>
+      <textarea id="sa-prompt" placeholder="描述该子智能体的角色、输出格式与分析重点..."></textarea>
+    </div>
+    <div class="subagent-row-2">
+      <div class="subagent-field">
+        <label>指定供应商（可选）</label>
+        <select id="sa-provider" onchange="onSubagentProviderChange()"></select>
+      </div>
+      <div class="subagent-field">
+        <label>指定模型（可选，留空跟随主 Agent）</label>
+        <input type="text" id="sa-model" list="sa-model-list" placeholder="留空跟随主 Agent">
+        <datalist id="sa-model-list"></datalist>
+      </div>
+    </div>
+    <div class="subagent-field">
+      <label>最大工具调用轮数（1–50）</label>
+      <input type="number" id="sa-rounds" min="1" max="50" value="15" style="max-width:140px">
+    </div>
+    <div class="subagent-field">
+      <label>允许使用的只读工具（不勾选则默认开放全部只读/安全工具）</label>
+      <div class="subagent-tools-grid" id="sa-tools-grid"></div>
+    </div>
+    <div class="ext-add-actions">
+      <button class="btn" onclick="closeSubagentModal()">取消</button>
+      <button class="btn btn-primary" onclick="saveSubagent()">保存子智能体</button>
+    </div>
+  </div>
+</div>
 {% endblock %}
 
 {% block scripts %}
@@ -376,6 +493,8 @@ async function loadExtensions() {
     extData = await resp.json();
     document.getElementById('mcp-count').textContent = (extData.mcp.servers || []).length || '';
     document.getElementById('skill-count').textContent = (extData.skill.skills || []).length || '';
+    const saItems = (extData.subagents && extData.subagents.items) || [];
+    document.getElementById('subagent-count').textContent = saItems.length + 1;
     renderCurrentTab();
   } catch(e) {
     console.error('Load extensions failed:', e);
@@ -387,6 +506,7 @@ function switchTab(tab) {
   document.querySelectorAll('.ext-tab').forEach(t => t.classList.toggle('active', t.dataset.tab === tab));
   document.getElementById('tab-mcp').style.display = tab === 'mcp' ? '' : 'none';
   document.getElementById('tab-skill').style.display = tab === 'skill' ? '' : 'none';
+  document.getElementById('tab-subagent').style.display = tab === 'subagent' ? '' : 'none';
   document.getElementById('btn-dirs').style.display = tab === 'skill' ? '' : 'none';
   renderCurrentTab();
 }
@@ -394,7 +514,8 @@ function switchTab(tab) {
 function renderCurrentTab() {
   if (!extData) return;
   if (currentTab === 'mcp') renderMCP();
-  else renderSkills();
+  else if (currentTab === 'skill') renderSkills();
+  else renderSubagents();
 }
 
 // === MCP ===
@@ -552,8 +673,233 @@ async function removeDir(path) {
   } catch(e) { alert(e.message); }
 }
 
+// === GitHub Import Modal ===
+function openImportRepoModal() {
+  document.getElementById('import-repo-url').value = '';
+  document.getElementById('import-repo-status').innerHTML = '';
+  document.getElementById('import-repo-modal').classList.add('open');
+}
+function closeImportRepoModal() {
+  document.getElementById('import-repo-modal').classList.remove('open');
+}
+async function submitImportRepo() {
+  const urlInput = document.getElementById('import-repo-url');
+  const btn = document.getElementById('import-repo-submit');
+  const status = document.getElementById('import-repo-status');
+  const repo_url = (urlInput.value || '').trim();
+  if (!repo_url) { status.textContent = '请输入仓库链接'; return; }
+  btn.disabled = true;
+  btn.textContent = '拉取中...';
+  status.textContent = '正在克隆并识别仓库类型...';
+  try {
+    const resp = await fetch('/api/extensions/import-repo', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({ repo_url }),
+    });
+    const data = await resp.json();
+    if (data.error) {
+      status.textContent = '✗ ' + data.error;
+      return;
+    }
+    if (data.kind === 'skill') {
+      status.textContent = '✓ ' + data.message;
+      await loadExtensions();
+      switchTab('skill');
+    } else if (data.prefill) {
+      const chatUrl = '/chat?prefill=' + encodeURIComponent(data.prefill);
+      status.innerHTML = `✓ ${data.message} <a href="${chatUrl}" class="btn btn-primary" style="display:inline-block;margin-left:8px;padding:4px 10px;font-size:12px;text-decoration:none">前往 Agent 转化/接入</a>`;
+    } else {
+      status.textContent = '✓ ' + (data.message || '导入完成');
+    }
+  } catch (e) {
+    status.textContent = '✗ 请求失败: ' + e.message;
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '导入';
+  }
+}
+
+// === Subagents ===
+function _escHtml(s) {
+  return String(s || '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+}
+
+function renderSubagents() {
+  const grid = document.getElementById('subagent-grid');
+  const sa = extData.subagents || { items: [], providers: [], available_tools: [] };
+  const items = sa.items || [];
+  const providerMap = {};
+  (sa.providers || []).forEach(p => { providerMap[p.id] = p.name || p.id; });
+
+  const builtinCard = `
+    <div class="ext-card" onclick="openBuiltinSubagentEditor()">
+      <div class="ext-card-top">
+        <span class="ext-card-name">通用调研子智能体</span>
+        <span class="ext-badge ext-badge-ok">BUILT-IN</span>
+      </div>
+      <div class="ext-card-desc">内置默认只读子智能体：当主 Agent 未指定特定子智能体 ID 时自动使用，可执行并行知识检索、联网调研与只读文件分析。点击可展开查看或基于此模板创建自定义配置。</div>
+      <div class="ext-card-footer">
+        <span class="ext-tag">跟随主 Agent 模型</span>
+        <span class="ext-tag">全部只读工具</span>
+        <span class="ext-card-ops" onclick="event.stopPropagation()">
+          <button class="ext-card-op-btn" onclick="openBuiltinSubagentEditor()">展开 / 定制</button>
+        </span>
+      </div>
+    </div>
+  `;
+
+  const customCards = items.map(item => {
+    const modelLabel = item.model
+      ? ((item.provider_id && providerMap[item.provider_id] ? providerMap[item.provider_id] + ' / ' : '') + item.model)
+      : (item.provider_id && providerMap[item.provider_id] ? providerMap[item.provider_id] : '跟随主 Agent 模型');
+    const toolsLabel = (item.allowed_tools && item.allowed_tools.length)
+      ? `${item.allowed_tools.length} 个指定工具`
+      : '全部只读工具';
+    const sid = _escHtml(item.id);
+    return `
+      <div class="ext-card" onclick="openSubagentModal('${sid}')">
+        <div class="ext-card-top">
+          <span class="ext-card-name">${_escHtml(item.name)}</span>
+          <label class="ext-switch" onclick="event.stopPropagation()">
+            <input type="checkbox" ${item.enabled !== false ? 'checked' : ''} onchange="toggleSubagent('${sid}', this.checked)">
+            <span class="ext-switch-track"></span>
+          </label>
+        </div>
+        <div class="ext-card-desc">${_escHtml(item.description || item.system_prompt || '自定义专用子智能体')}</div>
+        <div class="ext-card-footer">
+          <span class="ext-badge ext-badge-accent">${sid}</span>
+          <span class="ext-tag">${_escHtml(modelLabel)}</span>
+          <span class="ext-tag">${toolsLabel}</span>
+          <span class="ext-card-ops" onclick="event.stopPropagation()">
+            <button class="ext-card-op-btn" onclick="openSubagentModal('${sid}')">编辑</button>
+            <button class="ext-card-op-btn danger" onclick="deleteSubagent('${sid}')">删除</button>
+          </span>
+        </div>
+      </div>
+    `;
+  }).join('');
+
+  grid.innerHTML = builtinCard + customCards;
+}
+
+function openBuiltinSubagentEditor() {
+  openSubagentModal('');
+  document.getElementById('sa-modal-title').textContent = '基于内置模板创建自定义子智能体';
+  document.getElementById('sa-name').value = '通用调研子智能体（自定义）';
+  document.getElementById('sa-id').value = 'researcher-custom';
+  document.getElementById('sa-desc').value = '执行并行知识库检索、联网调研与只读文件分析，输出带来源标注的结构化结论。';
+  document.getElementById('sa-prompt').value = '你是主智能体派发的调研子智能体，请优先查证一手来源，输出结构化、精炼、带明确来源标注的结论。';
+  document.getElementById('sa-rounds').value = 15;
+}
+
+function openSubagentModal(editId) {
+  const sa = (extData && extData.subagents) || { items: [], providers: [], available_tools: [] };
+  const item = editId ? (sa.items || []).find(x => x.id === editId) : null;
+
+  document.getElementById('sa-modal-title').textContent = item ? '编辑自定义子智能体' : '新建自定义子智能体';
+  document.getElementById('sa-orig-id').value = item ? item.id : '';
+  document.getElementById('sa-name').value = item ? (item.name || '') : '';
+  document.getElementById('sa-id').value = item ? (item.id || '') : '';
+  document.getElementById('sa-id').disabled = !!item;
+  document.getElementById('sa-desc').value = item ? (item.description || '') : '';
+  document.getElementById('sa-prompt').value = item ? (item.system_prompt || '') : '';
+  document.getElementById('sa-rounds').value = item ? (item.max_rounds || 15) : 15;
+
+  const provSelect = document.getElementById('sa-provider');
+  provSelect.innerHTML = '<option value="">跟随主 Agent</option>' +
+    (sa.providers || []).map(p => `<option value="${_escHtml(p.id)}">${_escHtml(p.name || p.id)}</option>`).join('');
+  provSelect.value = item ? (item.provider_id || '') : '';
+  onSubagentProviderChange();
+  document.getElementById('sa-model').value = item ? (item.model || '') : '';
+
+  const selectedTools = new Set((item && item.allowed_tools) || []);
+  const toolsGrid = document.getElementById('sa-tools-grid');
+  const avail = sa.available_tools || [];
+  toolsGrid.innerHTML = avail.length
+    ? avail.map(t => `
+        <label class="subagent-tool-chip">
+          <input type="checkbox" value="${_escHtml(t)}" ${selectedTools.has(t) ? 'checked' : ''}>
+          <span>${_escHtml(t)}</span>
+        </label>
+      `).join('')
+    : '<span class="ext-add-hint" style="margin:0">暂无可选工具</span>';
+
+  document.getElementById('subagent-modal').classList.add('open');
+}
+
+function closeSubagentModal() {
+  document.getElementById('subagent-modal').classList.remove('open');
+}
+
+function onSubagentProviderChange() {
+  const pid = document.getElementById('sa-provider').value;
+  const sa = (extData && extData.subagents) || { providers: [] };
+  const prov = (sa.providers || []).find(p => p.id === pid);
+  const list = document.getElementById('sa-model-list');
+  const models = (prov && prov.models) || [];
+  list.innerHTML = models.map(m => `<option value="${_escHtml(m)}"></option>`).join('');
+}
+
+async function saveSubagent() {
+  const name = document.getElementById('sa-name').value.trim();
+  if (!name) { alert('请填写子智能体名称'); return; }
+  const origId = document.getElementById('sa-orig-id').value.trim();
+  const id = origId || document.getElementById('sa-id').value.trim();
+  const checkedTools = Array.from(document.querySelectorAll('#sa-tools-grid input[type="checkbox"]:checked')).map(el => el.value);
+  const payload = {
+    id,
+    name,
+    description: document.getElementById('sa-desc').value.trim(),
+    system_prompt: document.getElementById('sa-prompt').value.trim(),
+    provider_id: document.getElementById('sa-provider').value,
+    model: document.getElementById('sa-model').value.trim(),
+    max_rounds: Math.max(1, Math.min(parseInt(document.getElementById('sa-rounds').value, 10) || 15, 50)),
+    allowed_tools: checkedTools,
+    enabled: true,
+  };
+  try {
+    const resp = await fetch('/api/extensions/subagents', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await resp.json();
+    if (data.error) { alert(data.error); return; }
+    closeSubagentModal();
+    await loadExtensions();
+  } catch (e) { alert('保存失败: ' + e.message); }
+}
+
+async function toggleSubagent(id, enabled) {
+  try {
+    const resp = await fetch(`/api/extensions/subagents/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ enabled }),
+    });
+    const data = await resp.json();
+    if (data.error) alert(data.error);
+    await loadExtensions();
+  } catch (e) { alert('切换失败: ' + e.message); }
+}
+
+async function deleteSubagent(id) {
+  if (!confirm(`确定删除子智能体「${id}」吗？`)) return;
+  try {
+    const resp = await fetch(`/api/extensions/subagents/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    const data = await resp.json();
+    if (data.error) alert(data.error);
+    await loadExtensions();
+  } catch (e) { alert('删除失败: ' + e.message); }
+}
+
 // === Add Modal ===
 function openAddDialog() {
+  if (currentTab === 'subagent') {
+    openSubagentModal('');
+    return;
+  }
   const isMcp = currentTab === 'mcp';
   document.getElementById('add-title').textContent = isMcp ? '添加 MCP 服务器' : '添加 Skill';
   document.getElementById('add-sub').textContent = isMcp ? 'INSTALL MCP SERVER' : 'INSTALL SKILL';

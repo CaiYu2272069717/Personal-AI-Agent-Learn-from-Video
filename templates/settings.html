@@ -1,22 +1,43 @@
 {% extends "base.html" %}
 {% set active_page = 'settings' %}
-{% block title %}设置 - Learn From Video{% endblock %}
+{% block title %}设置 - 拾零{% endblock %}
 
 {% block body %}
 <main class="main-content">
   <div class="page-container">
-    <div class="page-header" style="display:flex;align-items:center;justify-content:space-between;margin-bottom:var(--space-8)">
-      <div>
-        <h1 class="page-title">设置</h1>
-        <p class="page-subtitle">配置 API 密钥、模型和系统行为。</p>
-      </div>
-      <div style="display:flex;align-items:center;gap:var(--space-3)">
-        <span id="save-status" class="text-sm text-muted"></span>
-        <button class="btn btn-primary" onclick="saveSettings()">保存设置</button>
+    <div class="page-header" style="position:sticky;top:0;z-index:20;padding:18px 0 14px;margin:-18px 0 var(--space-6);background:rgba(244,239,230,.94);backdrop-filter:blur(10px);border-bottom:1px solid var(--border-subtle)">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:16px">
+        <div style="flex:1;min-width:0">
+          <h1 class="page-title" style="margin:0">设置</h1>
+          <p class="page-subtitle" style="margin:4px 0 0">配置 API 密钥、模型和系统行为。</p>
+        </div>
+        <div style="position:relative;flex-shrink:0;display:flex;align-items:center">
+          <span id="save-status" class="text-sm text-muted" style="position:absolute;right:calc(100% + 12px);white-space:nowrap;pointer-events:none;font-weight:500"></span>
+          <button class="btn btn-primary" onclick="saveSettings()">保存设置</button>
+        </div>
       </div>
     </div>
 
     <div class="settings-grid" id="settings-form">
+      <!-- 多供应商模型池（ZCode 风格） -->
+      <div class="settings-section" id="providers-section" style="grid-column:1 / -1">
+        <div class="settings-section-header" style="display:flex;align-items:center;justify-content:space-between">
+          <div style="display:flex;align-items:center;gap:12px">
+            <div class="settings-section-icon" style="background:rgba(223,79,46,.12)">&#x1F50C;</div>
+            <div>
+              <div class="settings-section-title">多供应商模型池（对话框快捷切换）</div>
+              <div class="text-sm text-muted" style="font-size:12px">预先配置多个 OpenAI 兼容供应商，在聊天输入框左下角即可一键切换 Agent 模型。</div>
+            </div>
+          </div>
+          <div style="display:flex;align-items:center;gap:8px">
+            <button type="button" class="btn btn-outline" onclick="addProviderCard()">+ 添加供应商</button>
+          </div>
+        </div>
+        <div class="settings-section-body" style="padding-bottom:20px">
+          <div id="providers-list" class="providers-list"></div>
+        </div>
+      </div>
+
       <!-- ASR -->
       <div class="settings-section">
         <div class="settings-section-header">
@@ -112,8 +133,8 @@
           </div>
           <div class="form-group">
             <label class="form-label">最大工具调用轮数</label>
-            <input type="number" class="form-input" data-path="agent_llm.max_tool_rounds" min="1" max="50">
-            <div class="form-hint">限制单次 Agent 任务连续调用工具的轮数。</div>
+            <input type="number" class="form-input" data-path="agent_llm.max_tool_rounds" min="0" max="200" placeholder="100">
+            <div class="form-hint">默认 100 轮（填 0 或留空均按 100 轮处理，避免复杂多步任务中途截断）。</div>
           </div>
         </div>
       </div>
@@ -249,6 +270,18 @@
               <input type="number" class="form-input" data-path="pipeline.split_duration_min">
             </div>
           </div>
+          <label class="permission-setting-row" style="margin-top:8px">
+            <span>
+              <strong>B站优先直取字幕</strong>
+              <small>命中 CC / AI 字幕时直接跳过音频下载与 ASR，未命中自动回退纯音频转写。</small>
+            </span>
+            <input type="checkbox" data-path="bilibili.prefer_subtitle">
+            <span class="permission-switch" aria-hidden="true"></span>
+          </label>
+          <div class="form-group" style="margin-top:12px">
+            <label class="form-label">B站 Cookie（可选，用于提取需登录态的 AI 字幕）</label>
+            <input type="password" class="form-input" data-path="bilibili.cookie" placeholder="SESSDATA=...; bili_jct=...; buvid3=...">
+          </div>
         </div>
       </div>
 
@@ -273,7 +306,153 @@
 
 {% block scripts %}
 <script>
+let providersState = [];
+const expandedProviderIds = new Set();
+
 loadSettings();
+
+function escAttr(s) {
+  return String(s || '').replace(/&/g,'&amp;').replace(/"/g,'&quot;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+}
+
+function toggleProviderCard(id) {
+  // 手风琴模式：展开一个供应商时，自动收起其他已展开项
+  if (expandedProviderIds.has(id)) {
+    expandedProviderIds.clear();
+  } else {
+    expandedProviderIds.clear();
+    expandedProviderIds.add(id);
+  }
+  renderProvidersList();
+}
+
+function renderProvidersList() {
+  const container = document.getElementById('providers-list');
+  if (!container) return;
+  if (!providersState.length) {
+    container.innerHTML = '<p class="text-sm text-muted">暂未添加预置供应商。点击右上角「+ 添加供应商」后，即可在对话页左下角随时切换不同供应商和模型。</p>';
+    return;
+  }
+  container.innerHTML = providersState.map((p, idx) => {
+    const isOpen = expandedProviderIds.has(p.id);
+    const modelCount = (p.models || []).length;
+    const title = (p.name || '').trim() || '未命名供应商';
+    const hostPreview = (p.base_url || '').replace(/^https?:\/\//, '').slice(0, 36);
+    return `
+    <div class="provider-card${isOpen ? ' expanded' : ' collapsed'}" data-idx="${idx}">
+      <div class="provider-card-summary" onclick="toggleProviderCard('${escAttr(p.id)}')">
+        <div class="provider-summary-left">
+          <span class="provider-chevron">${isOpen ? '▾' : '▸'}</span>
+          <span class="provider-summary-name">${escAttr(title)}</span>
+          <span class="model-api-pill">API</span>
+          <span class="provider-summary-meta">${modelCount} 个模型${hostPreview ? ' · ' + escAttr(hostPreview) : ''}</span>
+        </div>
+        <div class="provider-summary-actions" onclick="event.stopPropagation()">
+          <span class="provider-latency" id="provider-latency-${idx}"></span>
+          <button type="button" class="btn btn-outline btn-xs" onclick="fetchProviderModels(${idx}, this)">测速并拉取</button>
+          <button type="button" class="btn btn-outline btn-xs" onclick="removeProviderCard(${idx})" title="删除">删除</button>
+        </div>
+      </div>
+      <div class="provider-card-body" style="display:${isOpen ? 'block' : 'none'}">
+        <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:12px;margin-top:10px">
+          <div class="form-group" style="margin-bottom:0">
+            <label class="form-label">供应商名称</label>
+            <input type="text" class="form-input" value="${escAttr(p.name)}" placeholder="如 DeepSeek / SiliconFlow" oninput="providersState[${idx}].name=this.value">
+          </div>
+          <div class="form-group" style="margin-bottom:0">
+            <label class="form-label">Base URL</label>
+            <input type="text" class="form-input" value="${escAttr(p.base_url)}" placeholder="https://api.example.com/v1" oninput="providersState[${idx}].base_url=this.value">
+          </div>
+          <div class="form-group" style="margin-bottom:0">
+            <label class="form-label">API Key</label>
+            <input type="password" class="form-input" value="${escAttr(p.api_key)}" placeholder="sk-..." oninput="providersState[${idx}].api_key=this.value">
+          </div>
+        </div>
+        <div class="form-group" style="margin-top:10px;margin-bottom:0">
+          <label class="form-label">常用/可用模型（逗号分隔，拉取后自动填充，对话页直接显示）</label>
+          <input type="text" class="form-input" value="${escAttr((p.models || []).join(', '))}" placeholder="deepseek-ai/DeepSeek-V3, Qwen/Qwen2.5-72B-Instruct" onchange="providersState[${idx}].models=this.value.split(',').map(s=>s.trim()).filter(Boolean);renderProvidersList()" oninput="providersState[${idx}].models=this.value.split(',').map(s=>s.trim()).filter(Boolean)">
+        </div>
+        ${(p.models || []).length ? `
+        <div class="form-group" style="margin-top:10px;margin-bottom:0">
+          <label class="form-label">视觉能力标记（点击切换：亮色「视觉」表示原生直传图片，未勾选则自动走 OCR 视觉模型解析）</label>
+          <div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:4px">
+            ${(p.models || []).map(m => {
+              const isVis = Array.isArray(p.vision_models) && p.vision_models.includes(m);
+              return `<button type="button" onclick="toggleProviderVisionModel(${idx}, '${escAttr(m)}')" style="display:inline-flex;align-items:center;gap:5px;padding:3px 9px;border-radius:4px;font-size:11.5px;cursor:pointer;border:1px solid ${isVis ? 'var(--accent)' : 'var(--border-default)'};background:${isVis ? 'var(--accent-muted, rgba(223,79,46,.12))' : 'var(--bg-surface, #f8f5ed)'};color:${isVis ? 'var(--accent)' : 'var(--text-secondary)'}">
+                <span>${escAttr(m)}</span>
+                <span style="font-size:10px;font-weight:600;padding:1px 4px;border-radius:3px;background:${isVis ? 'var(--accent)' : 'rgba(0,0,0,.06)'};color:${isVis ? '#fff' : 'var(--text-tertiary)'}">${isVis ? '视觉 ✓' : '纯文本'}</span>
+              </button>`;
+            }).join('')}
+          </div>
+        </div>` : ''}
+      </div>
+    </div>
+  `;}).join('');
+}
+
+function toggleProviderVisionModel(idx, modelName) {
+  const p = providersState[idx];
+  if (!p) return;
+  if (!Array.isArray(p.vision_models)) p.vision_models = [];
+  const i = p.vision_models.indexOf(modelName);
+  if (i >= 0) p.vision_models.splice(i, 1);
+  else p.vision_models.push(modelName);
+  renderProvidersList();
+}
+
+function addProviderCard() {
+  const id = 'provider_' + Date.now().toString(36);
+  providersState.push({
+    id,
+    name: '',
+    base_url: '',
+    api_key: '',
+    models: [],
+    favorite_models: [],
+    vision_models: [],
+    enabled: true,
+  });
+  expandedProviderIds.add(id);
+  renderProvidersList();
+}
+
+function removeProviderCard(idx) {
+  const removed = providersState[idx];
+  if (removed) expandedProviderIds.delete(removed.id);
+  providersState.splice(idx, 1);
+  renderProvidersList();
+}
+
+async function fetchProviderModels(idx, btn) {
+  const p = providersState[idx];
+  if (!p || !p.base_url || !p.api_key) {
+    alert('请先填写该供应商的 Base URL 和 API Key');
+    return;
+  }
+  btn.disabled = true;
+  const latEl = document.getElementById('provider-latency-' + idx);
+  if (latEl) latEl.textContent = '连接中...';
+  try {
+    const resp = await fetch('/api/settings/models', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({base_url: p.base_url, api_key: p.api_key, provider_id: p.id}),
+    });
+    const data = await resp.json();
+    if (data.error) {
+      if (latEl) latEl.textContent = '✗ ' + data.error;
+      return;
+    }
+    p.models = data.models || [];
+    renderProvidersList();
+    const latAfter = document.getElementById('provider-latency-' + idx);
+    if (latAfter) latAfter.textContent = `✓ ${p.models.length} 个模型 · ${data.latency_ms || 0}ms`;
+  } catch(e) {
+    if (latEl) latEl.textContent = '✗ ' + e.message;
+  } finally {
+    btn.disabled = false;
+  }
+}
 
 async function loadSettings() {
   try {
@@ -287,6 +466,8 @@ async function loadSettings() {
       if (el.type === 'checkbox') el.checked = Boolean(val);
       else el.value = val;
     });
+    providersState = Array.isArray(data.providers) ? data.providers : [];
+    renderProvidersList();
   } catch(e) {}
 }
 
@@ -295,15 +476,20 @@ async function saveSettings() {
   document.querySelectorAll('[data-path]').forEach(el => {
     const parts = el.dataset.path.split('.');
     const section = parts[0];
-    const key = parts.slice(1).join('.');
     if (!payload[section]) payload[section] = {};
-    // 处理嵌套 key (如 ocr.vlm_api_key)
     if (parts.length === 2) {
       payload[section][parts[1]] = el.type === 'checkbox'
         ? el.checked
         : el.type === 'number' ? (parseInt(el.value)||0) : el.value;
     }
   });
+  payload.providers = providersState
+    .filter(p => (p.name || p.base_url || '').trim())
+    .map(p => ({
+      ...p,
+      id: p.id || ('provider_' + Math.random().toString(36).slice(2, 8)),
+      name: (p.name || p.id || '未命名供应商').trim(),
+    }));
   const resp = await fetch('/api/settings', {
     method: 'PUT',
     headers: {'Content-Type': 'application/json'},

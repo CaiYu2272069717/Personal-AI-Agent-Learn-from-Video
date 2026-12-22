@@ -17,7 +17,7 @@ def test_config_defaults():
     assert config.embedding.dimensions == 1024
     assert config.pipeline.segment_duration_sec == 540
     assert config.host == "127.0.0.1"
-    assert config.port == 8000
+    assert config.port == 18632
 
 
 def test_config_load_from_file(tmp_path):

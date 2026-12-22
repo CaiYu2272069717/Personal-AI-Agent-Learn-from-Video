@@ -1,6 +1,6 @@
 {% extends "base.html" %}
 {% set active_page = 'submit' %}
-{% block title %}提交内容 - Learn From Video{% endblock %}
+{% block title %}提交内容 - 拾零{% endblock %}
 
 {% block body %}
 <main class="main-content">
@@ -17,8 +17,8 @@
       </div>
 
       <div class="form-group">
-        <label class="form-label">链接地址</label>
-        <input type="url" class="form-input" id="submit-url" placeholder="粘贴抖音、B站或文章链接..." onkeydown="if(event.key==='Enter')submitUrl()">
+        <label class="form-label">链接地址（支持直接粘贴抖音/B站分享文案，自动提取链接）</label>
+        <input type="text" class="form-input" id="submit-url" placeholder="粘贴抖音、B站分享文案或文章链接..." onkeydown="if(event.key==='Enter')submitUrl()">
       </div>
 
       <div style="display:grid;grid-template-columns:1fr 1fr;gap:var(--space-4)">
@@ -50,6 +50,18 @@
       </div>
 
       <div class="result-area" id="submit-result"></div>
+
+      <!-- 后台与近期任务队列 -->
+      <div class="recent-tasks-section" id="recent-tasks-section" style="margin-top:32px;border-top:1px solid var(--border-subtle);padding-top:22px">
+        <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:14px">
+          <div style="display:flex;align-items:center;gap:10px">
+            <span style="font:700 13px/1.3 var(--font-display, serif);color:var(--text-primary);letter-spacing:.02em">后台与近期任务</span>
+            <span id="recent-tasks-badge" style="display:none;font:600 10.5px/1 var(--font-mono, monospace);padding:3px 7px;border-radius:3px;background:rgba(223,79,46,.12);color:var(--accent)"></span>
+          </div>
+          <button type="button" id="recent-tasks-refresh-btn" class="btn btn-outline btn-xs" onclick="loadRecentTasks(true)" style="font-size:11.5px;padding:4px 11px">刷新队列</button>
+        </div>
+        <div id="recent-tasks-list" style="display:flex;flex-direction:column;gap:10px"></div>
+      </div>
     </div>
   </div>
 </main>
@@ -67,5 +79,5 @@ function setMode(btn, mode) {
   document.getElementById('exit-group').style.display = mode === 'semi' ? '' : 'none';
 }
 </script>
-<script src="/static/js/submit.js"></script>
+<script src="/static/js/submit.js?v=20261221c"></script>
 {% endblock %}

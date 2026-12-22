@@ -1,6 +1,6 @@
 {% extends "base.html" %}
 {% set active_page = 'chat' %}
-{% block title %}智能助手 - Learn From Video{% endblock %}
+{% block title %}拾零 · 智能助手{% endblock %}
 
 {% block head %}
 <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/highlight.js@11.9.0/styles/github-dark-dimmed.min.css">
@@ -32,13 +32,10 @@
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
         </button>
         <div class="chat-status-dot"></div>
-        <span class="chat-header-title">Agent</span>
+        <span class="chat-header-title">拾零</span>
         <span class="chat-header-badge">在线</span>
       </div>
       <div class="chat-header-right">
-        <button class="chat-header-btn" onclick="openWorkspaceSettings()" title="工作空间">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
-        </button>
         <button class="chat-header-btn" onclick="newConversation()" title="开启新会话">
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15a4 4 0 0 1-4 4H8l-5 3V7a4 4 0 0 1 4-4h6"/><line x1="19" y1="2" x2="19" y2="10"/><line x1="15" y1="6" x2="23" y2="6"/></svg>
         </button>
@@ -51,10 +48,10 @@
     <div class="chat-messages" id="chat-messages">
       <div class="chat-welcome" id="chat-welcome">
         <div class="chat-welcome-icon">
-          <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M12 2L2 7l10 5 10-5-10-5z"/><path d="M2 17l10 5 10-5"/><path d="M2 12l10 5 10-5"/></svg>
+          <img src="/static/img/logo-shiling.svg?v=1" alt="拾零" width="64" height="64" style="display:block;width:100%;height:100%">
         </div>
-        <h2>Learn Video Agent</h2>
-        <p>基于你的知识库回答问题 · 支持联网搜索 · 可执行工具调用</p>
+        <h2>拾零</h2>
+        <p>拾取知识、化零为整 · 知识库检索 · 联网调研 · 工具执行</p>
         <div class="chat-capabilities">
           <div class="capability-tag"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg> 知识检索</div>
           <div class="capability-tag"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12a9 9 0 0 1-9 9m9-9a9 9 0 0 0-9-9m9 9H3m9 9a9 9 0 0 1-9-9m9 9c1.66 0 3-4.03 3-9s-1.34-9-3-9m0 18c-1.66 0-3-4.03-3-9s1.34-9 3-9"/></svg> 联网搜索</div>
@@ -79,13 +76,65 @@
       <div class="chat-input-wrapper" id="chat-input-wrapper">
         <div class="skill-suggestions" id="skill-suggestions"></div>
         <div class="skill-suggestions" id="file-suggestions" style="display:none"></div>
-        <textarea id="chat-input" class="chat-input" placeholder="输入消息，/ 唤起技能，@ 引用工作区文件，Shift+Enter 换行" rows="1" onkeydown="handleKey(event)" oninput="handleInput()"></textarea>
+        <div class="url-quick-bar" id="url-quick-bar" style="display:none">
+          <span class="url-quick-label" id="url-quick-label">检测到视频/内容链接</span>
+          <div class="url-quick-actions">
+            <button type="button" class="url-quick-btn primary" id="url-quick-ingest" onclick="quickIngestDetectedUrl()">直接总结入库</button>
+            <button type="button" class="url-quick-btn" onclick="dismissDetectedUrl()">仅对话</button>
+          </div>
+        </div>
+        <textarea id="chat-input" class="chat-input" placeholder="输入消息，/ 唤起技能，@ 引用工作区文件，粘贴B站/抖音链接可一键入库" rows="1" onkeydown="handleKey(event)" oninput="handleInput()"></textarea>
         <div class="chat-input-files" id="file-list"></div>
         <div class="chat-input-meta">
           <div class="chat-input-left">
             <button class="chat-upload-btn" onclick="document.getElementById('file-upload').click()" title="上传文件">
               <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.49"/></svg>
             </button>
+            <div class="model-switcher" id="model-switcher">
+              <button type="button" class="model-switcher-btn" id="model-switcher-btn" onclick="toggleModelSwitcher(event)" title="切换 Agent 模型与供应商">
+                <span class="model-switcher-dot"></span>
+                <span class="model-switcher-label" id="model-switcher-label">加载模型...</span>
+                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="6 9 12 15 18 9"/></svg>
+              </button>
+              <div class="model-switcher-popover" id="model-switcher-popover" style="display:none">
+                <div class="model-provider-flyout" id="model-provider-flyout" style="display:none">
+                  <div class="model-provider-list" id="model-provider-list"></div>
+                  <a href="/settings#providers-section" class="model-provider-footer">管理模型</a>
+                </div>
+                <div class="model-main-panel">
+                  <div class="model-provider-header" id="model-provider-header">
+                    <span class="model-provider-trigger-left">
+                      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/><polyline points="3.27 6.96 12 12.01 20.73 6.96"/><line x1="12" y1="22.08" x2="12" y2="12"/></svg>
+                      <span id="model-current-provider-name">默认供应商</span>
+                      <span class="model-api-pill">API</span>
+                    </span>
+                  </div>
+                  <div class="model-switcher-search-wrap">
+                    <span class="model-search-prefix">模型</span>
+                    <input type="text" class="model-switcher-search" id="model-switcher-search" placeholder="搜索模型..." oninput="renderModelSwitcherList(this.value)">
+                  </div>
+                  <div class="model-switcher-list" id="model-switcher-list"></div>
+                </div>
+              </div>
+            </div>
+            <div class="workdir-switcher" id="workdir-switcher">
+              <button type="button" class="workdir-switcher-btn" id="workdir-switcher-btn" onclick="toggleWorkdirPopover(event)" title="切换 Agent 工作目录">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+                <span class="workdir-switcher-label" id="workdir-switcher-label">workspace</span>
+              </button>
+              <div class="workdir-popover" id="workdir-popover" style="display:none" onclick="event.stopPropagation()">
+                <div class="workdir-popover-title">Agent 工作目录</div>
+                <div class="workdir-input-row">
+                  <input type="text" class="form-input workdir-popover-input" id="workdir-inline-input" placeholder="留空则使用默认 workspace/" onkeydown="if(event.key==='Enter'){event.preventDefault();saveInlineWorkdir();}">
+                  <button type="button" class="btn btn-outline btn-xs" id="workdir-browse-btn" onclick="browseInlineWorkdir(this)" title="打开系统文件夹选择框">浏览...</button>
+                </div>
+                <div class="workdir-popover-hint" id="workdir-popover-hint">可手动输入路径或点击「浏览...」弹窗选择文件夹</div>
+                <div class="workdir-popover-actions">
+                  <button type="button" class="btn btn-outline btn-xs" onclick="resetInlineWorkdir()">恢复默认</button>
+                  <button type="button" class="btn btn-primary btn-xs" onclick="saveInlineWorkdir()">应用</button>
+                </div>
+              </div>
+            </div>
             <label class="agent-access-toggle">
               <input type="checkbox" id="agent-full-access" onchange="setAgentFullAccess(this.checked)">
               <span class="agent-access-track"><span></span></span>
@@ -107,43 +156,9 @@
     </div>
   </div>
 
-  <div class="tool-panel" id="workspace-modal" onclick="if(event.target===this)closeWorkspaceSettings()">
-    <div class="tool-panel-content" style="max-width:420px">
-      <div class="tool-panel-header">
-        <h3>工作空间设置</h3>
-        <button class="tool-panel-close" onclick="closeWorkspaceSettings()">×</button>
-      </div>
-      <div class="tool-panel-body">
-        <div class="form-group">
-          <label class="form-label">工作目录</label>
-          <input type="text" class="form-input" id="workspace-dir" placeholder="默认 workspace/">
-        </div>
-        <div class="form-group">
-          <label class="form-label">Agent 模型</label>
-          <div style="display:flex;gap:6px">
-            <input type="text" class="form-input" id="agent-model" placeholder="模型名" list="workspace-agent-models" style="flex:1">
-            <datalist id="workspace-agent-models"></datalist>
-            <button class="btn btn-outline btn-icon" onclick="fetchWorkspaceModels(this)" title="获取模型列表" style="white-space:nowrap;padding:0 10px">
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="1 4 1 10 7 10"/><path d="M3.51 15a9 9 0 1 0 2.13-9.36L1 10"/></svg>
-            </button>
-          </div>
-        </div>
-        <div class="form-group">
-          <label class="form-label">最大工具调用轮数</label>
-          <input type="number" class="form-input" id="max-rounds" value="10" min="1" max="50">
-        </div>
-        <label class="permission-setting-row">
-          <span><strong>允许完全访问</strong><small>中高风险操作不再逐次询问，永久黑名单仍会拦截。</small></span>
-          <input type="checkbox" id="workspace-full-access">
-          <span class="permission-switch" aria-hidden="true"></span>
-        </label>
-        <button class="btn btn-primary w-full" onclick="saveWorkspaceSettings()">保存</button>
-      </div>
-    </div>
-  </div>
 </div>
 {% endblock %}
 
 {% block scripts %}
-<script src="/static/js/chat.js?v=20260914"></script>
+<script src="/static/js/chat.js?v=20261222a"></script>
 {% endblock %}

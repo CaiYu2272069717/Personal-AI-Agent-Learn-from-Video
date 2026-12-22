@@ -99,6 +99,35 @@ class PermissionManager:
                 return True
         return False
 
+    @staticmethod
+    def infer_mcp_risk_level(tool_name: str) -> str:
+        """为浏览器/桌面控制类 MCP 工具推断默认风险级别。"""
+        lower = (tool_name or "").lower()
+        if not lower.startswith("mcp__"):
+            return "safe"
+
+        parts = lower.split("__", 2)
+        server = parts[1] if len(parts) > 1 else ""
+        action = parts[2] if len(parts) > 2 else ""
+
+        readonly_keywords = (
+            "snapshot", "screenshot", "state", "scrape", "list", "get",
+            "console", "network", "tabs", "wait", "read", "info",
+        )
+        if "windows" in server:
+            if any(k in action for k in readonly_keywords):
+                return "low"
+            return "high"
+
+        if "playwright" in server or "browser" in server:
+            if any(k in action for k in ("evaluate", "run_code", "exec")):
+                return "high"
+            if any(k in action for k in readonly_keywords):
+                return "low"
+            return "medium"
+
+        return "safe"
+
     def _format_confirm_medium(self, tool_name: str, arguments: dict) -> str:
         """格式化中危确认提示"""
         if tool_name == "write_file":
@@ -109,6 +138,9 @@ class PermissionManager:
             path = arguments.get("path", "")
             old = arguments.get("old_text", "")[:100]
             return f"✏️ 编辑文件确认\n路径: {path}\n替换: {old}...\n是否允许？"
+        elif tool_name.startswith("mcp__playwright__"):
+            action = tool_name.split("__", 2)[-1]
+            return f"🌐 浏览器操作确认 ({action})\n参数: {str(arguments)[:160]}\n是否允许执行？"
         return f"⚠️ 需要确认执行: {tool_name}"
 
     def _format_confirm_high(self, tool_name: str, arguments: dict) -> str:
@@ -116,4 +148,10 @@ class PermissionManager:
         if tool_name == "run_command":
             cmd = arguments.get("command", "")
             return f"🔴 执行命令确认\n命令: {cmd}\n\n⚠️ 此操作可能产生不可逆影响，是否执行？"
+        elif tool_name.startswith("mcp__windows"):
+            action = tool_name.split("__", 2)[-1]
+            return f"🖥️ 桌面控制确认 ({action})\n参数: {str(arguments)[:160]}\n\n⚠️ 将直接操作你的 Windows 桌面，是否允许？"
+        elif tool_name.startswith("mcp__playwright__"):
+            action = tool_name.split("__", 2)[-1]
+            return f"🔴 浏览器高危操作确认 ({action})\n参数: {str(arguments)[:160]}\n是否允许执行？"
         return f"🔴 高危操作确认: {tool_name}"

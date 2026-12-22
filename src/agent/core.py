@@ -16,9 +16,132 @@ from ..database import Database
 from .skill_loader import SkillManager
 
 
-# 上下文窗口保留 token 上限（粗估）。6000 对多步工具任务太小：几次工具返回
-# 就会把早期消息截掉，模型丢失任务目标后就开始“自己发挥”。
+# 上下文窗口保留 token 上限（粗估）。
 MAX_CONTEXT_TOKENS = 24000
+# 触发 LLM 自动上下文压缩（Compaction）的 token 阈值
+COMPACT_TRIGGER_TOKENS = int(MAX_CONTEXT_TOKENS * 0.78)
+
+_VISION_MODEL_RE = re.compile(
+    r"(vl|vision|gpt-4o|gpt-4\.1|gpt-5|gpt-6|claude-3|claude-4|gemini|kimi|qwen3|glm-4v|glm-5|minimax-m)",
+    re.IGNORECASE,
+)
+_IMAGE_EXT_MIME = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+}
+
+
+def _model_supports_vision(model_name: str, explicit_flag: bool = False) -> bool:
+    return bool(explicit_flag or _VISION_MODEL_RE.search(model_name or ""))
+
+
+def _extract_referenced_images(text: str) -> list[tuple[str, Any]]:
+    """提取用户消息中引用的工作区图片（@path.png），返回 [(rel_path, Path), ...]（最多 4 张）。"""
+    if not text or "@" not in text:
+        return []
+    workdir = get_agent_workdir()
+    refs = re.findall(r"@([^\s@]+?\.(?:png|jpe?g|webp|gif))(?=\s|$|[，。；;,])", text, flags=re.IGNORECASE)
+    if not refs:
+        return []
+    found = []
+    seen = set()
+    for rel in refs:
+        if rel in seen or len(found) >= 4:
+            continue
+        seen.add(rel)
+        candidate = (workdir / rel).resolve(strict=False)
+        try:
+            candidate.relative_to(workdir)
+        except ValueError:
+            continue
+        if candidate.is_file():
+            found.append((rel, candidate))
+    return found
+
+
+def _build_user_message_content(text: str, config) -> Any:
+    """检测用户消息中引用的工作区图片（@path.png），视觉模型自动以 image_url 多模态块传入。"""
+    import base64
+
+    if not text or "@" not in text:
+        return text
+    if getattr(config, "provider_id", ""):
+        can_vision = bool(getattr(config, "supports_vision", False))
+    else:
+        can_vision = _model_supports_vision(getattr(config, "model", ""), getattr(config, "supports_vision", False))
+    if not can_vision:
+        return text
+
+    found = _extract_referenced_images(text)
+    if not found:
+        return text
+
+    image_parts = []
+    for _, candidate in found:
+        try:
+            raw = candidate.read_bytes()
+        except OSError:
+            continue
+        if len(raw) > 6 * 1024 * 1024:
+            continue
+        mime = _IMAGE_EXT_MIME.get(candidate.suffix.lower(), "image/png")
+        b64 = base64.b64encode(raw).decode("ascii")
+        image_parts.append({
+            "type": "image_url",
+            "image_url": {"url": f"data:{mime};base64,{b64}"},
+        })
+
+    if not image_parts:
+        return text
+    return [{"type": "text", "text": text}] + image_parts
+
+
+async def _enrich_images_with_ocr(text: str) -> tuple[str, int]:
+    """非视觉模型兜底：调用已配置的 OCR 视觉模型提取/描述引用图片内容，合并到提示词后发给 Agent LLM。"""
+    found = _extract_referenced_images(text)
+    if not found:
+        return text, 0
+
+    from ..ocr import ocr_image
+
+    descriptions = []
+    for rel, candidate in found:
+        try:
+            desc = (await ocr_image(str(candidate)) or "").strip()
+        except Exception:
+            desc = ""
+        if not desc:
+            continue
+        if desc.startswith("{") and '"error"' in desc:
+            continue
+        descriptions.append(f"- 图片 `@{rel}` 内容解析：\n{desc}")
+
+    if not descriptions:
+        return text, 0
+    merged = (
+        f"{text}\n\n"
+        "[系统提示：当前主模型不支持原生图片输入，已自动调用 OCR 视觉模型解析上述图片内容，请结合以下解析结果回答用户]\n"
+        + "\n\n".join(descriptions)
+    )
+    return merged, len(descriptions)
+
+
+def _strip_vision_images(messages: list) -> list:
+    """把多模态消息降级为纯文本（当模型或代理不支持 image_url 时自动回退）。"""
+    cleaned = []
+    for msg in messages:
+        content = msg.get("content")
+        if isinstance(content, list):
+            texts = [part.get("text", "") for part in content if isinstance(part, dict) and part.get("type") == "text"]
+            new_msg = dict(msg)
+            new_msg["content"] = "\n".join(t for t in texts if t)
+            cleaned.append(new_msg)
+        else:
+            cleaned.append(msg)
+    return cleaned
 
 # 某些模型（如 GLM）会调用自己内置的工具名而非用户注册的工具名。
 # 这里做一层映射，将模型内置别名路由到我们已注册的工具。
@@ -142,9 +265,21 @@ def _estimate_tokens(text: str) -> int:
 
 
 def _message_tokens(msg: dict) -> int:
-    """单条消息的 token 开销，含 tool_calls 参数。"""
+    """单条消息的 token 开销，含多模态文本块与 tool_calls 参数。"""
     content = msg.get("content", "") or ""
-    tokens = _estimate_tokens(content) if isinstance(content, str) else 0
+    if isinstance(content, str):
+        tokens = _estimate_tokens(content)
+    elif isinstance(content, list):
+        tokens = 0
+        for part in content:
+            if not isinstance(part, dict):
+                continue
+            if part.get("type") == "text":
+                tokens += _estimate_tokens(part.get("text", ""))
+            elif part.get("type") == "image_url":
+                tokens += 280  # 单张图片保守估算
+    else:
+        tokens = 0
     for call in msg.get("tool_calls") or []:
         arguments = ((call or {}).get("function") or {}).get("arguments") or ""
         tokens += _estimate_tokens(arguments) if isinstance(arguments, str) else 0
@@ -242,6 +377,7 @@ class AgentCore:
         self.permission_mgr = PermissionManager()
         self._skill_manager = None  # SkillManager 实例
         self._pending_confirmations: Dict[str, asyncio.Future] = {}
+        self.tool_registry.set_subagent_runner(self.run_subagent)
 
     def set_skill_manager(self, skill_manager):
         """注入 Skill 管理器，用于自动匹配 Skill 上下文"""
@@ -364,6 +500,7 @@ class AgentCore:
 - 当用户要求执行某个动作（写入/编辑/命令）时，应直接调用对应工具，不要仅在文本中描述意图
 - 工具返回错误时，先根据错误修正参数或换用合适工具；不要把“尝试过”当成“已完成”
 - 后续步骤依赖前一步结果时，必须读取真实工具结果后再继续，不要猜测文件内容、命令输出或条目 ID
+- 复杂多步骤任务可调用 `update_todos` 维护任务清单实时展示进度；多主题并行调研或跨文件深度阅读可调用 `spawn_subagent` 派发只读子智能体{self._build_subagents_prompt_note()}
 
 ## 工作原则
 - 开始前先在内部明确用户要得到的最终结果；多步骤任务要持续执行到结果完成或出现无法自行解决的明确阻塞
@@ -405,10 +542,18 @@ class AgentCore:
         if history:
             messages.extend(history)
 
-        messages.append({"role": "user", "content": actual_message})
+        user_content = _build_user_message_content(actual_message, config)
+        if isinstance(user_content, str) and _extract_referenced_images(actual_message):
+            yield {"type": "status", "status": "ocr", "label": "正在用 OCR 模型解析图片"}
+            user_content, _ = await _enrich_images_with_ocr(actual_message)
+        messages.append({"role": "user", "content": user_content})
 
-        # 上下文窗口管理：截断过长历史
-        messages = _truncate_history(messages, MAX_CONTEXT_TOKENS)
+        # 上下文窗口管理：超阈值优先 LLM 自动压缩摘要，失败回退安全截断
+        if sum(_message_tokens(m) for m in messages) > COMPACT_TRIGGER_TOKENS:
+            yield {"type": "status", "status": "compacting", "label": "正在压缩对话上下文"}
+            messages = await self._compact_history(client, config, messages)
+        else:
+            messages = _truncate_history(messages, MAX_CONTEXT_TOKENS)
 
         tools = self.tool_registry.list_tools()
         # 多步骤请求不适合硬路由：首轮锁定单一工具会让模型跳过前置步骤。
@@ -419,8 +564,8 @@ class AgentCore:
         # 显式动作优先让模型自己调（首轮收窄工具 + tool_choice=required）；
         # 模型没调时在循环内回退到确定性执行，兼容不支持 tool_choice 的代理。
 
-        # Tool-call 循环
-        max_rounds = max(1, min(config.max_tool_rounds or 10, 50))
+        # Tool-call 循环（未设置或填 0 时默认 100 轮，上限 200 轮）
+        max_rounds = max(1, min(config.max_tool_rounds or 100, 200))
         complete_text = ""
         for round_idx in range(max_rounds):
             yield {"type": "status", "status": "thinking", "label": "正在思考"}
@@ -446,10 +591,22 @@ class AgentCore:
                         request_kwargs["tool_choice"] = "required"
                 response = await client.chat.completions.create(**request_kwargs)
             except Exception as e:
-                # 部分代理不支持 tool_choice；去掉后重试一次，仍失败才报错。
-                if request_kwargs.get("tool_choice"):
+                # 1. 部分代理不支持 tool_choice；2. 部分非视觉模型拒绝 image_url 多模态块（自动降级为 OCR 视觉描述合并提示词）；做一次无损重试。
+                has_multimodal = any(isinstance(m.get("content"), list) for m in messages)
+                if request_kwargs.get("tool_choice") or has_multimodal:
                     try:
                         request_kwargs.pop("tool_choice", None)
+                        if has_multimodal:
+                            messages = _strip_vision_images(messages)
+                            if _extract_referenced_images(actual_message):
+                                yield {"type": "status", "status": "ocr", "label": "模型不支持视觉，正改用 OCR 解析图片"}
+                                enriched, cnt = await _enrich_images_with_ocr(actual_message)
+                                if cnt > 0:
+                                    for m in reversed(messages):
+                                        if m.get("role") == "user":
+                                            m["content"] = enriched
+                                            break
+                            request_kwargs["messages"] = messages
                         response = await client.chat.completions.create(**request_kwargs)
                     except Exception as retry_error:
                         yield {"type": "error", "content": str(retry_error)}
@@ -587,7 +744,7 @@ class AgentCore:
                     args = {}
 
                 tool_def = self.tool_registry.get_tool(func_name)
-                risk = tool_def.risk_level if tool_def else "safe"
+                risk = tool_def.risk_level if tool_def else self.permission_mgr.infer_mcp_risk_level(func_name)
                 allowed, reason = self.permission_mgr.check_tool_permission(
                     func_name, risk, args
                 )
@@ -631,6 +788,9 @@ class AgentCore:
                     else:
                         tool_result = result
                     yield {"type": "tool_result", "call_id": entry["call_id"], "tool": entry["name"], "result": tool_result[:2000]}
+                    if entry["name"] == "update_todos":
+                        todos = self.tool_registry.get_todos(conversation_id)
+                        yield {"type": "todos_update", "todos": todos}
                     tool_result = _cap_tool_result(tool_result)
                     messages.append({"role": "tool", "tool_call_id": entry["call_id"], "content": tool_result})
                     await self._save_structured_message(conversation_id, messages[-1])
@@ -668,8 +828,12 @@ class AgentCore:
                 messages.append({"role": "tool", "tool_call_id": entry["call_id"], "content": tool_result})
                 await self._save_structured_message(conversation_id, messages[-1])
 
-            # 工具结果会让上下文快速膨胀；不控制会在后几轮被上游拒掉。
-            messages = _truncate_history(messages, MAX_CONTEXT_TOKENS)
+            # 工具结果会让上下文快速膨胀；接近阈值时自动做上下文压缩，防止丢失早期任务目标。
+            if sum(_message_tokens(m) for m in messages) > COMPACT_TRIGGER_TOKENS:
+                yield {"type": "status", "status": "compacting", "label": "正在压缩对话上下文"}
+                messages = await self._compact_history(client, config, messages)
+            else:
+                messages = _truncate_history(messages, MAX_CONTEXT_TOKENS)
 
         # 轮数用尽：把已完成的工作交给模型做一次无工具收尾，而不是只抛一条错误。
         async for event in self._final_answer_without_tools(
@@ -688,7 +852,7 @@ class AgentCore:
         tool_name, args = explicit_call
         call_id = f"explicit-{conversation_id}-{user_message_id or 'turn'}"
         tool_def = self.tool_registry.get_tool(tool_name)
-        risk = tool_def.risk_level if tool_def else "safe"
+        risk = tool_def.risk_level if tool_def else self.permission_mgr.infer_mcp_risk_level(tool_name)
         allowed, reason = self.permission_mgr.check_tool_permission(tool_name, risk, args)
 
         assistant_msg = {
@@ -802,6 +966,224 @@ class AgentCore:
             return
         await self._save_message(conversation_id, "assistant", final)
         yield {"type": "done", "content": final, "conversation_id": conversation_id}
+
+    async def _compact_history(self, client, config, messages: list, max_tokens: int = MAX_CONTEXT_TOKENS) -> list:
+        """自动上下文压缩（Compaction）：用 LLM 摘要中间历史消息，保留系统提示、首条锚点与最近若干轮。"""
+        if len(messages) <= 6:
+            return _truncate_history(messages, max_tokens)
+
+        system = messages[0]
+        rest = messages[1:]
+        anchor_idx = next((i for i, m in enumerate(rest) if m.get("role") == "user"), 0)
+        anchor = rest[anchor_idx]
+
+        # 保留最近约 40% 预算的完整消息（不切断 tool_calls / tool 配对）
+        recent_budget = int(max_tokens * 0.42)
+        recent_tokens = 0
+        keep_from = len(rest)
+        for i in range(len(rest) - 1, anchor_idx, -1):
+            t = _message_tokens(rest[i])
+            if recent_tokens + t > recent_budget and keep_from < len(rest):
+                break
+            recent_tokens += t
+            keep_from = i
+        keep_from = _shift_past_orphan_tool_results(rest, keep_from)
+
+        middle = rest[anchor_idx + 1 : keep_from]
+        if len(middle) < 2:
+            return _truncate_history(messages, max_tokens)
+
+        # 拼装待摘要片段（限制输入长度防二次超限）
+        digest_lines = []
+        for m in middle:
+            role = m.get("role", "")
+            content = m.get("content") or ""
+            if isinstance(content, list):
+                content = " ".join(p.get("text", "") for p in content if isinstance(p, dict) and p.get("type") == "text")
+            if content:
+                digest_lines.append(f"[{role}] {content[:800]}")
+        digest_input = "\n".join(digest_lines)[:12000]
+        if not digest_input.strip():
+            return _truncate_history(messages, max_tokens)
+
+        try:
+            resp = await asyncio.wait_for(
+                client.chat.completions.create(
+                    model=config.model,
+                    messages=[
+                        {
+                            "role": "system",
+                            "content": (
+                                "你是对话上下文压缩器。请将以下历史对话和工具结果压缩为简洁的结构化摘要，"
+                                "保留：1) 用户核心目标与约束；2) 已确认的关键事实、文件路径、条目ID与URL；"
+                                "3) 已完成的步骤与待解决事项。用中文精炼输出，不超过 600 字。"
+                            ),
+                        },
+                        {"role": "user", "content": digest_input},
+                    ],
+                    temperature=0.2,
+                    max_tokens=900,
+                    stream=False,
+                ),
+                timeout=20,
+            )
+            summary = (resp.choices[0].message.content or "").strip() if resp.choices else ""
+        except Exception:
+            summary = ""
+
+        if not summary:
+            return _truncate_history(messages, max_tokens)
+
+        compacted = [
+            system,
+            anchor,
+            {"role": "system", "content": f"[早期 {len(middle)} 条消息已自动压缩为摘要]\n{summary}"},
+        ] + rest[keep_from:]
+        return _truncate_history(compacted, max_tokens)
+
+    def _build_subagents_prompt_note(self) -> str:
+        """把用户在 /extensions 中启用的自定义子智能体注入系统提示词，供主 Agent 按需选用。"""
+        cfg = get_config()
+        enabled = [
+            s for s in (getattr(cfg, "subagents", None) or [])
+            if isinstance(s, dict) and s.get("enabled", True) and s.get("id")
+        ]
+        if not enabled:
+            return ""
+        lines = ["\n  - 已配置的自定义子智能体（调用 `spawn_subagent` 时可传入对应 `agent_id`）："]
+        for s in enabled:
+            desc = (s.get("description") or "").strip()
+            lines.append(f"    * `{s['id']}`（{s.get('name') or s['id']}）：{desc or '专用子智能体'}")
+        return "\n".join(lines)
+
+    async def run_subagent(self, task: str, role: str = "调研子智能体", max_rounds: int = 15, agent_id: str = "") -> str:
+        """运行隔离的只读子智能体（支持内置通用子智能体与用户自定义子智能体配置）。"""
+        app_cfg = get_config()
+        config = app_cfg.agent_llm
+        client = self._get_client()
+        model_name = config.model
+        readonly_tools = self.tool_registry.list_readonly_tools()
+        workdir = get_agent_workdir()
+        custom_prompt = ""
+
+        target_id = (agent_id or "").strip()
+        if target_id:
+            matched = next(
+                (
+                    s for s in (getattr(app_cfg, "subagents", None) or [])
+                    if isinstance(s, dict)
+                    and s.get("enabled", True)
+                    and (s.get("id") == target_id or s.get("name") == target_id)
+                ),
+                None,
+            )
+            if matched:
+                role = matched.get("name") or role
+                custom_prompt = (matched.get("system_prompt") or "").strip()
+                if matched.get("max_rounds"):
+                    max_rounds = max(1, min(int(matched["max_rounds"]), 50))
+                req_tools = [t for t in (matched.get("allowed_tools") or []) if isinstance(t, str) and t.strip()]
+                if req_tools:
+                    req_set = set(req_tools)
+                    filtered = [t for t in readonly_tools if t["function"]["name"] in req_set]
+                    if filtered:
+                        readonly_tools = filtered
+                sub_pid = (matched.get("provider_id") or "").strip()
+                sub_model = (matched.get("model") or "").strip()
+                if sub_pid:
+                    prov = next(
+                        (p for p in (app_cfg.providers or []) if isinstance(p, dict) and p.get("id") == sub_pid),
+                        None,
+                    )
+                    if prov and prov.get("base_url"):
+                        client = AsyncOpenAI(
+                            base_url=prov["base_url"],
+                            api_key=prov.get("api_key") or "empty",
+                            timeout=config.timeout,
+                        )
+                        if sub_model:
+                            model_name = sub_model
+                        elif prov.get("models"):
+                            model_name = prov["models"][0]
+                elif sub_model:
+                    model_name = sub_model
+
+        sys_prompt = (
+            f"你是主智能体派发的子智能体，角色：{role}。\n"
+            f"当前工作目录：`{workdir}`。\n"
+            "你只能使用提供的只读/安全工具完成指定子任务，完成后直接输出结构化、精炼、带来源标注的调研结论给主智能体。"
+        )
+        if custom_prompt:
+            sys_prompt = f"{sys_prompt}\n\n## 专属角色指令\n{custom_prompt}"
+
+        sub_messages = [
+            {"role": "system", "content": sys_prompt},
+            {"role": "user", "content": task},
+        ]
+
+        tool_calls_used = 0
+        final_text = ""
+        for _ in range(max_rounds):
+            try:
+                resp = await client.chat.completions.create(
+                    model=model_name,
+                    messages=sub_messages,
+                    tools=readonly_tools if readonly_tools else None,
+                    temperature=min(config.temperature, 0.5),
+                    max_tokens=min(config.max_tokens, 4096),
+                    stream=False,
+                )
+            except Exception as exc:
+                return json.dumps({"role": role, "agent_id": target_id, "error": str(exc)}, ensure_ascii=False)
+
+            msg = resp.choices[0].message if resp.choices else None
+            if not msg:
+                break
+            content = _clean_citations(msg.content or "")
+            tcs = msg.tool_calls or []
+            if not tcs:
+                final_text = content
+                break
+
+            sub_messages.append({
+                "role": "assistant",
+                "content": content or None,
+                "tool_calls": [
+                    {
+                        "id": tc.id or f"sub_{tool_calls_used}_{i}",
+                        "type": "function",
+                        "function": {"name": tc.function.name, "arguments": tc.function.arguments or "{}"},
+                    }
+                    for i, tc in enumerate(tcs)
+                ],
+            })
+            allowed_names = {t["function"]["name"] for t in readonly_tools}
+            async def _exec_one(tc_obj):
+                fname = _MAP_BUILTIN_TOOLS.get(tc_obj.function.name, tc_obj.function.name)
+                if fname not in allowed_names:
+                    return json.dumps({"error": f"子智能体仅限只读工具，不允许调用 {fname}"}, ensure_ascii=False)
+                try:
+                    fargs = json.loads(tc_obj.function.arguments or "{}")
+                except json.JSONDecodeError:
+                    fargs = {}
+                return await self.tool_registry.execute(fname, fargs, 0, 0)
+
+            results = await asyncio.gather(*[_exec_one(tc) for tc in tcs], return_exceptions=True)
+            tool_calls_used += len(tcs)
+            for i, (tc, res) in enumerate(zip(tcs, results)):
+                out = json.dumps({"error": str(res)}, ensure_ascii=False) if isinstance(res, Exception) else _cap_tool_result(str(res), 6000)
+                sub_messages.append({
+                    "role": "tool",
+                    "tool_call_id": tc.id or f"sub_{tool_calls_used}_{i}",
+                    "content": out,
+                })
+
+        return json.dumps({
+            "role": role,
+            "agent_id": target_id,
+            "summary": final_text or "子智能体已达到最大轮数，未输出最终总结。",
+            "tool_calls_used": tool_calls_used,
+        }, ensure_ascii=False)
 
     async def _save_message(
         self,

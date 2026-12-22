@@ -27,15 +27,16 @@ logger = logging.getLogger(__name__)
 
 @dataclass
 class Skill:
-    """一个 Skill 的完整描述"""
-    name: str  # skill 唯一标识（目录名）
+    """一个 Skill 的完整描述（兼容 DSH / OpenCode / Claude Code / Codex 的 SKILL.md 规范）"""
+    name: str  # skill 唯一标识（目录名或文件名）
     display_name: str  # 展示名称
     description: str  # 简要描述
     triggers: list = field(default_factory=list)  # 触发关键词列表
     instructions: str = ""  # 完整指令文本（注入到 system prompt）
     tools: list = field(default_factory=list)  # skill 自带的工具定义
     tool_functions: dict = field(default_factory=dict)  # 工具实现
-    path: str = ""  # skill 目录路径
+    path: str = ""  # skill 目录或文件路径
+    references: list = field(default_factory=list)  # 附带 references/ 文档相对路径
 
 
 def _parse_yaml_frontmatter(content: str) -> tuple:
@@ -69,11 +70,25 @@ def _parse_yaml_frontmatter(content: str) -> tuple:
         # 简单的 YAML 解析（不依赖 pyyaml）
         current_key = None
         current_list = None
+        multiline_mode = False
 
-        for line in frontmatter_text.split("\n"):
-            line = line.rstrip()
-            if not line or line.startswith("#"):
+        def _strip_quotes(val: str) -> str:
+            val = val.strip()
+            if len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'"):
+                return val[1:-1]
+            return val
+
+        for raw_line in frontmatter_text.split("\n"):
+            line = raw_line.rstrip()
+            if not line or line.lstrip().startswith("#"):
                 continue
+
+            # 多行块内容（缩进行）
+            if multiline_mode and current_key and raw_line.startswith((" ", "\t")):
+                prev = metadata.get(current_key, "")
+                metadata[current_key] = (prev + "\n" + line.strip()).strip()
+                continue
+            multiline_mode = False
 
             # 列表项: "  - value"
             list_match = re.match(r"^\s+-\s+(.+)", line)
@@ -81,17 +96,28 @@ def _parse_yaml_frontmatter(content: str) -> tuple:
                 if current_list is None:
                     current_list = []
                     metadata[current_key] = current_list
-                current_list.append(list_match.group(1).strip())
+                current_list.append(_strip_quotes(list_match.group(1)))
                 continue
 
-            # 键值对: "key: value"
-            kv_match = re.match(r"^(\w[\w_-]*):\s*(.*)", line)
+            # 键值对: "key: value"（兼容 kebab-case 如 allowed-tools）
+            kv_match = re.match(r"^([A-Za-z0-9_-]+):\s*(.*)", line)
             if kv_match:
                 current_key = kv_match.group(1)
                 value = kv_match.group(2).strip()
                 current_list = None
-                if value:
-                    metadata[current_key] = value
+                if value in (">", "|", ">-", "|-"):
+                    metadata[current_key] = ""
+                    multiline_mode = True
+                elif value.startswith("[") and value.endswith("]"):
+                    items = [
+                        _strip_quotes(x)
+                        for x in value[1:-1].split(",")
+                        if x.strip()
+                    ]
+                    metadata[current_key] = items
+                    current_list = items
+                elif value:
+                    metadata[current_key] = _strip_quotes(value)
                 continue
 
     return metadata, body
@@ -167,14 +193,22 @@ class SkillManager:
             return 0
 
         loaded = 0
-        for entry in os.listdir(skills_dir):
-            skill_dir = os.path.join(skills_dir, entry)
-            skill_file = os.path.join(skill_dir, "SKILL.md")
+        for entry in sorted(os.listdir(skills_dir)):
+            entry_path = os.path.join(skills_dir, entry)
 
-            if not os.path.isfile(skill_file):
+            # 1. 目录式 Skill: <name>/SKILL.md
+            if os.path.isdir(entry_path):
+                skill_file = os.path.join(entry_path, "SKILL.md")
+                if not os.path.isfile(skill_file):
+                    continue
+                skill = self._load_single_skill(entry_path, skill_file, default_name=entry)
+            # 2. 平铺式 Skill: <name>.md（兼容 DSH / Claude Code 平铺 Skill）
+            elif os.path.isfile(entry_path) and entry.lower().endswith(".md") and entry.lower() != "readme.md":
+                stem = os.path.splitext(entry)[0]
+                skill = self._load_single_skill(skills_dir, entry_path, default_name=stem, load_tools=False)
+            else:
                 continue
 
-            skill = self._load_single_skill(skill_dir, skill_file)
             if skill:
                 self._skills[skill.name] = skill
                 loaded += 1
@@ -183,33 +217,68 @@ class SkillManager:
         logger.info(f"Skill 管理器: 已加载 {loaded} 个 Skill")
         return loaded
 
-    def _load_single_skill(self, skill_dir: str, skill_file: str) -> Optional[Skill]:
-        """加载单个 Skill"""
+    def _load_single_skill(
+        self,
+        skill_dir: str,
+        skill_file: str,
+        default_name: str = "",
+        load_tools: bool = True,
+    ) -> Optional[Skill]:
+        """加载单个 Skill（兼容跨生态 SKILL.md 扩展字段与 references/ 附带文档）"""
         try:
             with open(skill_file, "r", encoding="utf-8") as f:
                 content = f.read()
 
             metadata, body = _parse_yaml_frontmatter(content)
+            fallback_name = default_name or os.path.basename(skill_dir)
 
             # 加载 skill 自带的工具
-            tool_defs, tool_funcs = _load_skill_tools(skill_dir)
+            tool_defs, tool_funcs = _load_skill_tools(skill_dir) if load_tools else ([], {})
+
+            # 兼容 triggers / keywords / whenToUse 等跨生态字段
+            triggers = []
+            for key in ("triggers", "keywords", "whenToUse", "when_to_use"):
+                raw_t = metadata.get(key)
+                if isinstance(raw_t, list):
+                    triggers.extend(str(x).strip() for x in raw_t if str(x).strip())
+                elif isinstance(raw_t, str) and raw_t.strip():
+                    triggers.extend(x.strip() for x in raw_t.split(",") if x.strip())
+            # 去重保序
+            triggers = list(dict.fromkeys(triggers))
+
+            desc = str(metadata.get("description") or metadata.get("whenToUse") or metadata.get("when_to_use") or "").strip()
+
+            # 扫描 references/ 或 References/ 附带参考文档
+            references = []
+            if load_tools and os.path.isdir(skill_dir):
+                for ref_folder in ("references", "References"):
+                    ref_dir = os.path.join(skill_dir, ref_folder)
+                    if os.path.isdir(ref_dir):
+                        for root, _, files in os.walk(ref_dir):
+                            for fn in sorted(files):
+                                rel = os.path.relpath(os.path.join(root, fn), skill_dir)
+                                references.append(rel.replace("\\", "/"))
+
+            instructions = body.strip()
+            if references:
+                ref_list = "\n".join(f"- {os.path.join(skill_dir, r)}" for r in references[:15])
+                instructions += f"\n\n### 附带参考文档（可按需用 read_file 读取）\n{ref_list}"
 
             skill = Skill(
-                name=metadata.get("name", os.path.basename(skill_dir)),
-                display_name=metadata.get("display_name",
-                                          metadata.get("name",
-                                                       os.path.basename(skill_dir))),
-                description=metadata.get("description", ""),
-                triggers=metadata.get("triggers", []),
-                instructions=body.strip(),
+                name=str(metadata.get("name") or fallback_name).strip(),
+                display_name=str(metadata.get("display_name") or metadata.get("name") or fallback_name).strip(),
+                description=desc,
+                triggers=triggers,
+                instructions=instructions,
                 tools=tool_defs,
                 tool_functions=tool_funcs,
-                path=skill_dir,
+                path=skill_dir if load_tools else skill_file,
+                references=references,
             )
             return skill
 
         except Exception as e:
-            logger.error(f"加载 Skill 失败 [{skill_dir}]: {e}")
+            logger.error(f"加载 Skill 失败 [{skill_file}]: {e}")
             return None
 
     def match_skills(self, user_input: str) -> list:

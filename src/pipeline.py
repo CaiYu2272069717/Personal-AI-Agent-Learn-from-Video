@@ -87,6 +87,8 @@ class Pipeline:
         self._queue: asyncio.Queue = asyncio.Queue()
         self._running = False
         self._current_task: Optional[TaskContext] = None
+        self._current_asyncio_task: Optional[asyncio.Task] = None
+        self._cancelled_ids: set[int] = set()
 
     async def submit(
         self,
@@ -134,6 +136,31 @@ class Pipeline:
         await self._queue.put(ctx)
         return task_id
 
+    async def cancel(self, task_id: int) -> dict:
+        """取消排队中或运行中的后台任务。"""
+        async with Database() as db:
+            cursor = await db.execute("SELECT id, status FROM tasks WHERE id = ?", (task_id,))
+            row = await cursor.fetchone()
+            if not row:
+                return {"status": "not_found", "error": "任务不存在"}
+            if row["status"] in ("completed", "failed", "cancelled"):
+                return {"status": row["status"], "task_id": task_id, "message": "任务已结束"}
+
+            self._cancelled_ids.add(task_id)
+            await db.execute(
+                """UPDATE tasks SET status = 'cancelled', error = '用户已取消',
+                   updated_at = CURRENT_TIMESTAMP
+                   WHERE id = ? AND status IN ('queued', 'pending', 'running')""",
+                (task_id,),
+            )
+            await db.commit()
+
+        if self._current_task and self._current_task.task_id == task_id:
+            if self._current_asyncio_task and not self._current_asyncio_task.done():
+                self._current_asyncio_task.cancel()
+
+        return {"status": "cancelled", "task_id": task_id}
+
     async def start_worker(self):
         """启动队列消费者"""
         self._running = True
@@ -143,20 +170,37 @@ class Pipeline:
             except asyncio.TimeoutError:
                 continue
 
+            if ctx.task_id in self._cancelled_ids:
+                self._cancelled_ids.discard(ctx.task_id)
+                ctx.status = "cancelled"
+                ctx.error = "用户已取消"
+                await self._update_task_status(ctx)
+                self._queue.task_done()
+                continue
+
             self._current_task = ctx
+            self._current_asyncio_task = asyncio.create_task(self._run_pipeline(ctx))
             try:
-                await self._run_pipeline(ctx)
+                await self._current_asyncio_task
+            except asyncio.CancelledError:
+                ctx.status = "cancelled"
+                ctx.error = "用户已取消"
+                await self._update_task_status(ctx)
             except Exception as e:
                 ctx.status = "failed"
                 ctx.error = str(e)
                 await self._update_task_status(ctx)
             finally:
+                self._cancelled_ids.discard(ctx.task_id)
+                self._current_asyncio_task = None
                 self._current_task = None
                 self._queue.task_done()
 
     async def stop(self):
         """停止消费者"""
         self._running = False
+        if self._current_asyncio_task and not self._current_asyncio_task.done():
+            self._current_asyncio_task.cancel()
 
     async def _run_pipeline(self, ctx: TaskContext):
         """执行管线各阶段"""
@@ -209,27 +253,79 @@ class Pipeline:
         (ctx.task_dir / "parse_result.json").write_text(output, encoding='utf-8')
 
     async def _stage_download(self, ctx: TaskContext):
-        """S2: 下载视频"""
-        from .media.downloader import download_video
+        """S2: 字幕直通 / 图文 OCR / 纯音频直取 / 视频下载兜底"""
+        from .media.downloader import (
+            download_audio_only,
+            download_audio_stream,
+            download_images,
+            download_video,
+        )
 
-        if ctx.parse_result and ctx.parse_result.video_url:
-            video_path = await download_video(
-                ctx.parse_result.video_url,
+        pr = ctx.parse_result
+
+        # 1. 已有正文或直取字幕（文章 / B站直取字幕）→ 跳过音频与 ASR 阶段
+        if pr and pr.text_content:
+            ctx.transcript = pr.text_content
+            (ctx.task_dir / "transcript.txt").write_text(ctx.transcript, encoding='utf-8')
+            ctx.entry_stage = Stage.SUMMARIZE
+            return
+
+        # 2. 图文 / 图集（如抖音 note/slides）→ 并发下载图片 + OCR 汇总正文
+        if pr and pr.content_type == "note" and pr.image_urls:
+            from .ocr import ocr_image
+
+            img_paths = await download_images(pr.image_urls, ctx.task_dir / "images")
+            sections = []
+            if pr.title:
+                sections.append(f"标题/文案：{pr.title}")
+            for idx, img_path in enumerate(img_paths, start=1):
+                ocr_text = await ocr_image(str(img_path))
+                cleaned = (ocr_text or "").strip()
+                if cleaned and not cleaned.startswith('{"error"'):
+                    sections.append(f"[图 {idx}]\n{cleaned}")
+            ctx.transcript = "\n\n".join(sections).strip() or pr.title or ""
+            if ctx.transcript:
+                (ctx.task_dir / "transcript.txt").write_text(ctx.transcript, encoding='utf-8')
+            ctx.entry_stage = Stage.SUMMARIZE
+            return
+
+        # 3. B站无字幕视频 → 直接拉取 16kHz 纯音频，跳过视频下载与抽音频
+        if pr and pr.source == "bilibili" and pr.url:
+            audio_path = await download_audio_only(
+                pr.url,
                 ctx.task_dir,
-                f"{ctx.parse_result.source_id}.mp4",
+                "audio_16k.mp3",
+                compress_16k=True,
+            )
+            ctx.audio_path = audio_path
+            ctx.entry_stage = Stage.SPLIT_AUDIO
+            return
+
+        # 4. 抖音等含视频直链内容 → 优先 FFmpeg 远程流直抽 16kHz 音频，失败回退完整视频下载
+        if pr and pr.video_url:
+            try:
+                audio_path = await download_audio_stream(
+                    pr.video_url,
+                    ctx.task_dir / "audio_16k.mp3",
+                )
+                ctx.audio_path = audio_path
+                ctx.entry_stage = Stage.SPLIT_AUDIO
+                return
+            except Exception:
+                pass
+            video_path = await download_video(
+                pr.video_url,
+                ctx.task_dir,
+                f"{pr.source_id}.mp4",
             )
             ctx.video_path = video_path
         elif ctx.input_file and Path(ctx.input_file).suffix in ('.mp4', '.mkv', '.avi'):
             ctx.video_path = Path(ctx.input_file)
-        else:
-            # 文章类：无需下载，直接用 text_content
-            if ctx.parse_result and ctx.parse_result.text_content:
-                ctx.transcript = ctx.parse_result.text_content
-                # 跳过后续音频阶段
-                ctx.entry_stage = Stage.SUMMARIZE
 
     async def _stage_extract_audio(self, ctx: TaskContext):
-        """S3: 提取音频"""
+        """S3: 提取音频（若 S2 已直接产出 16k 音频则跳过）"""
+        if ctx.audio_path and Path(ctx.audio_path).exists():
+            return
         if not ctx.video_path:
             if ctx.input_file and Path(ctx.input_file).exists():
                 ctx.video_path = Path(ctx.input_file)
@@ -400,7 +496,7 @@ class Pipeline:
         if stage == Stage.PARSE:
             data = json.loads((td / "parse_result.json").read_text(encoding='utf-8'))
             from .parsers.router import ParseResult
-            ctx.parse_result = ParseResult(**{k: v for k, v in data.items() if k != 'parts' and k != 'image_urls'})
+            ctx.parse_result = ParseResult(**data)
         elif stage == Stage.EXTRACT_AUDIO:
             ctx.audio_path = td / "audio_16k.mp3"
         elif stage == Stage.SPLIT_AUDIO:

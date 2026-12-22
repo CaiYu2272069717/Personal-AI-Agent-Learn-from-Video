@@ -30,11 +30,39 @@ class ASRConfig:
 
 
 @dataclass
+class ProviderConfig:
+    """可复用的 LLM 供应商配置（参考 ZCode 多供应商切换台）"""
+    id: str = ""
+    name: str = ""
+    base_url: str = ""
+    api_key: str = ""
+    models: list = field(default_factory=list)
+    favorite_models: list = field(default_factory=list)
+    vision_models: list = field(default_factory=list)
+    enabled: bool = True
+
+
+@dataclass
+class SubagentConfig:
+    """用户可自定义的子智能体配置（在扩展能力页面管理）"""
+    id: str = ""
+    name: str = ""
+    description: str = ""
+    system_prompt: str = ""
+    provider_id: str = ""  # 留空则继承主 Agent 供应商
+    model: str = ""        # 留空则继承主 Agent 模型
+    allowed_tools: list = field(default_factory=list)  # 留空则允许全部只读安全工具
+    max_rounds: int = 8
+    enabled: bool = True
+
+
+@dataclass
 class LLMConfig:
     """LLM 总结配置"""
     base_url: str = "https://api.siliconflow.cn/v1"
     api_key: str = ""
     model: str = "deepseek-ai/DeepSeek-V3"
+    provider_id: str = ""
     temperature: float = 0.3
     max_tokens: int = 4096
 
@@ -45,11 +73,12 @@ class AgentLLMConfig:
     base_url: str = "https://api.siliconflow.cn/v1"
     api_key: str = ""
     model: str = "deepseek-ai/DeepSeek-V3"
+    provider_id: str = ""
     temperature: float = 0.7
     max_tokens: int = 8192
     supports_vision: bool = False
     supports_function_calling: bool = True
-    max_tool_rounds: int = 10
+    max_tool_rounds: int = 100
 
 
 @dataclass
@@ -122,6 +151,14 @@ class SkillConfig:
 
 
 @dataclass
+class BilibiliConfig:
+    """B站解析与字幕提取配置（Cookie 可选，用于获取需要登录态的 AI/CC 字幕）"""
+    cookie: str = ""
+    prefer_subtitle: bool = True
+    preferred_lang: str = "zh-CN"
+
+
+@dataclass
 class AppConfig:
     """应用总配置"""
     asr: ASRConfig = field(default_factory=ASRConfig)
@@ -134,8 +171,11 @@ class AppConfig:
     agent_permission: AgentPermissionConfig = field(default_factory=AgentPermissionConfig)
     mcp: MCPConfig = field(default_factory=MCPConfig)
     skill: SkillConfig = field(default_factory=SkillConfig)
+    bilibili: BilibiliConfig = field(default_factory=BilibiliConfig)
+    providers: list = field(default_factory=list)
+    subagents: list = field(default_factory=list)
     host: str = "127.0.0.1"
-    port: int = 8000
+    port: int = 18632
 
 
 def _deep_update(base: dict, override: dict) -> dict:
@@ -171,7 +211,56 @@ def _load_from_env() -> dict:
         env_map.setdefault("web_search", {})["tavily_api_key"] = os.getenv("TAVILY_API_KEY")
     if os.getenv("OCR_API_KEY"):
         env_map.setdefault("ocr", {})["vlm_api_key"] = os.getenv("OCR_API_KEY")
+    if os.getenv("BILIBILI_COOKIE"):
+        env_map.setdefault("bilibili", {})["cookie"] = os.getenv("BILIBILI_COOKIE")
     return env_map
+
+
+def _normalize_providers(raw_providers: list) -> list:
+    """规范化多供应商列表，容错缺失字段。"""
+    normalized = []
+    for item in raw_providers or []:
+        if not isinstance(item, dict):
+            continue
+        pid = str(item.get("id", "")).strip()
+        if not pid:
+            continue
+        cfg = ProviderConfig(
+            id=pid,
+            name=str(item.get("name") or pid).strip(),
+            base_url=str(item.get("base_url") or "").strip(),
+            api_key=str(item.get("api_key") or "").strip(),
+            models=list(item.get("models") or []),
+            favorite_models=list(item.get("favorite_models") or []),
+            vision_models=[str(m).strip() for m in (item.get("vision_models") or []) if str(m).strip()],
+            enabled=bool(item.get("enabled", True)),
+        )
+        normalized.append(asdict(cfg))
+    return normalized
+
+
+def _normalize_subagents(raw_subagents: list) -> list:
+    """规范化自定义子智能体列表。"""
+    normalized = []
+    for item in raw_subagents or []:
+        if not isinstance(item, dict):
+            continue
+        sid = str(item.get("id", "")).strip()
+        if not sid:
+            continue
+        cfg = SubagentConfig(
+            id=sid,
+            name=str(item.get("name") or sid).strip(),
+            description=str(item.get("description") or "").strip(),
+            system_prompt=str(item.get("system_prompt") or "").strip(),
+            provider_id=str(item.get("provider_id") or "").strip(),
+            model=str(item.get("model") or "").strip(),
+            allowed_tools=[str(t).strip() for t in (item.get("allowed_tools") or []) if str(t).strip()],
+            max_rounds=max(1, min(int(item.get("max_rounds") or 15), 50)),
+            enabled=bool(item.get("enabled", True)),
+        )
+        normalized.append(asdict(cfg))
+    return normalized
 
 
 def load_config() -> AppConfig:
@@ -195,6 +284,9 @@ def load_config() -> AppConfig:
         agent_permission=AgentPermissionConfig(**base["agent_permission"]),
         mcp=MCPConfig(**base.get("mcp", {})),
         skill=SkillConfig(**base.get("skill", {})),
+        bilibili=BilibiliConfig(**base.get("bilibili", {})),
+        providers=_normalize_providers(base.get("providers", [])),
+        subagents=_normalize_subagents(base.get("subagents", [])),
         host=base["host"],
         port=base["port"],
     )

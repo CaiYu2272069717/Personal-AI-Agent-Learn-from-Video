@@ -81,8 +81,49 @@ def _extract_text(result: dict) -> str:
     raise ValueError("VLM 响应中没有可用的文字内容")
 
 
+def _prepare_local_image_data_url(path: Path) -> str:
+    """读取本地图片并按需压缩/缩放（长边 <= 1600px），避免大图导致 VLM OCR 超时。"""
+    raw = path.read_bytes()
+    suffix = path.suffix.lstrip('.').lower()
+    mime = f"image/{suffix}" if suffix in ('png', 'gif', 'webp') else "image/jpeg"
+
+    # 对超过 600KB 或分辨率过大的静态图自动缩放压缩为高清晰 JPEG
+    if suffix != 'gif' and len(raw) > 600 * 1024:
+        try:
+            import io
+            from PIL import Image
+            with Image.open(io.BytesIO(raw)) as img:
+                w, h = img.size
+                max_side = 1600
+                if max(w, h) > max_side:
+                    scale = max_side / float(max(w, h))
+                    img = img.resize((max(1, int(w * scale)), max(1, int(h * scale))), Image.Resampling.LANCZOS)
+                if img.mode not in ('RGB', 'L'):
+                    bg = Image.new('RGB', img.size, (255, 255, 255))
+                    if img.mode == 'RGBA':
+                        bg.paste(img, mask=img.split()[3])
+                    else:
+                        bg.paste(img.convert('RGB'))
+                    img = bg
+                elif img.mode == 'L':
+                    img = img.convert('RGB')
+                buf = io.BytesIO()
+                img.save(buf, format='JPEG', quality=85, optimize=True)
+                compressed = buf.getvalue()
+                if len(compressed) < len(raw):
+                    raw = compressed
+                    mime = "image/jpeg"
+        except Exception:
+            pass
+
+    b64 = base64.b64encode(raw).decode()
+    return f"data:{mime};base64,{b64}"
+
+
 async def _ocr_vlm(path_or_url: str, config) -> str:
-    """使用视觉 LLM 进行 OCR"""
+    """使用视觉 LLM 进行 OCR（自动大图压缩 + 150s 超时 + 瞬时超时自动重试一次）"""
+    import asyncio
+
     if not config.vlm_api_key:
         return json.dumps({"error": "OCR VLM API Key 未配置"}, ensure_ascii=False)
 
@@ -90,16 +131,13 @@ async def _ocr_vlm(path_or_url: str, config) -> str:
     if path_or_url.startswith(('http://', 'https://')):
         image_content = {"type": "image_url", "image_url": {"url": path_or_url}}
     else:
-        # 本地文件转 base64
         path = Path(path_or_url)
         if not path.exists():
             return json.dumps({"error": f"图片不存在: {path_or_url}"}, ensure_ascii=False)
-        data = base64.b64encode(path.read_bytes()).decode()
-        suffix = path.suffix.lstrip('.').lower()
-        mime = f"image/{suffix}" if suffix in ('png', 'gif', 'webp') else "image/jpeg"
+        data_url = _prepare_local_image_data_url(path)
         image_content = {
             "type": "image_url",
-            "image_url": {"url": f"data:{mime};base64,{data}"}
+            "image_url": {"url": data_url}
         }
 
     endpoint = f"{config.vlm_base_url.rstrip('/')}/chat/completions"
@@ -109,52 +147,63 @@ async def _ocr_vlm(path_or_url: str, config) -> str:
         "messages": [{
             "role": "user",
             "content": [
-                {"type": "text", "text": "请识别并提取图片中的所有文字内容，保持原始排版格式。只输出文字内容，不要其他说明。"},
+                {"type": "text", "text": "请准确识别并提取图片中的所有文字与关键视觉信息，保持原始排版结构，简洁输出，不要多余寒暄。"},
                 image_content,
             ]
         }],
         "max_tokens": 2000,
     }
 
-    try:
-        timeout = httpx.Timeout(90.0, connect=15.0)
-        async with httpx.AsyncClient(timeout=timeout) as client:
-            response = await client.post(
-                endpoint,
-                json=payload,
-                headers={"Authorization": f"Bearer {config.vlm_api_key}"},
-            )
+    timeout = httpx.Timeout(150.0, connect=20.0)
+    last_exc: Optional[Exception] = None
+    for attempt in range(2):
+        try:
+            async with httpx.AsyncClient(timeout=timeout) as client:
+                response = await client.post(
+                    endpoint,
+                    json=payload,
+                    headers={"Authorization": f"Bearer {config.vlm_api_key}"},
+                )
 
-        if not response.is_success:
-            detail = _response_error_detail(response)
+            if not response.is_success:
+                detail = _response_error_detail(response)
+                return json.dumps(
+                    {"error": f"VLM OCR 请求失败 ({response.status_code}): {detail}"},
+                    ensure_ascii=False,
+                )
+
+            result = response.json()
+            return _extract_text(result)
+
+        except (httpx.TimeoutException, httpx.RequestError) as exc:
+            last_exc = exc
+            if attempt == 0:
+                await asyncio.sleep(1.5)
+                continue
+            if isinstance(exc, httpx.TimeoutException):
+                return json.dumps(
+                    {"error": f"OCR 请求超时（视觉模型 150 秒内未响应，已重试）: {_format_exception(exc)}"},
+                    ensure_ascii=False,
+                )
             return json.dumps(
-                {"error": f"VLM OCR 请求失败 ({response.status_code}): {detail}"},
+                {"error": f"OCR 网络请求失败: {_format_exception(exc)}"},
+                ensure_ascii=False,
+            )
+        except (ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
+            return json.dumps(
+                {"error": f"OCR 响应解析失败: {_format_exception(exc)}"},
+                ensure_ascii=False,
+            )
+        except Exception as exc:
+            return json.dumps(
+                {"error": f"OCR 异常: {_format_exception(exc)}"},
                 ensure_ascii=False,
             )
 
-        result = response.json()
-        return _extract_text(result)
-
-    except httpx.TimeoutException as exc:
-        return json.dumps(
-            {"error": f"OCR 请求超时（视觉模型 90 秒内未响应）: {_format_exception(exc)}"},
-            ensure_ascii=False,
-        )
-    except httpx.RequestError as exc:
-        return json.dumps(
-            {"error": f"OCR 网络请求失败: {_format_exception(exc)}"},
-            ensure_ascii=False,
-        )
-    except (ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
-        return json.dumps(
-            {"error": f"OCR 响应解析失败: {_format_exception(exc)}"},
-            ensure_ascii=False,
-        )
-    except Exception as exc:
-        return json.dumps(
-            {"error": f"OCR 异常: {_format_exception(exc)}"},
-            ensure_ascii=False,
-        )
+    return json.dumps(
+        {"error": f"OCR 请求失败: {_format_exception(last_exc) if last_exc else '未知错误'}"},
+        ensure_ascii=False,
+    )
 
 
 async def _ocr_paddleocr(path_or_url: str) -> str:

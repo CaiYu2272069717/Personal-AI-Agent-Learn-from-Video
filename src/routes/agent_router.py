@@ -145,8 +145,11 @@ async def chat(req: ChatRequest):
             if await cursor.fetchone():
                 raise HTTPException(status_code=409, detail="当前会话已有任务正在运行")
         else:
+            from ..config import get_config
+            wd = (get_config().agent_permission.working_dir or "").strip()
             cursor = await db.execute(
-                "INSERT INTO conversations (title) VALUES (?)", (req.message[:50],)
+                "INSERT INTO conversations (title, working_dir) VALUES (?, ?)",
+                (req.message[:50], wd),
             )
             conv_id = cursor.lastrowid
 
@@ -269,19 +272,38 @@ async def list_conversations():
         cursor = await db.execute(
             """SELECT c.*,
                       (SELECT status FROM agent_runs r WHERE r.conversation_id = c.id
-                       ORDER BY r.created_at DESC LIMIT 1) AS run_status
-               FROM conversations c ORDER BY c.created_at DESC LIMIT 50"""
+                       ORDER BY r.created_at DESC LIMIT 1) AS run_status,
+                      COALESCE((SELECT MAX(m.created_at) FROM messages m WHERE m.conversation_id = c.id), c.created_at) AS last_active_at
+               FROM conversations c
+               ORDER BY last_active_at DESC, c.id DESC
+               LIMIT 80"""
         )
         rows = await cursor.fetchall()
-    return {"conversations": [dict(row) for row in rows]}
+    items = []
+    for row in rows:
+        d = dict(row)
+        wd = (d.get("working_dir") or "").strip()
+        if wd:
+            label = Path(wd.rstrip("\\/")).name or wd
+        else:
+            label = "workspace"
+        d["working_dir"] = wd
+        d["workdir_label"] = label
+        items.append(d)
+    return {"conversations": items}
 
 
 @router.post("/conversations")
 async def create_conversation(title: str = ""):
+    from ..config import get_config
+    wd = (get_config().agent_permission.working_dir or "").strip()
     async with Database() as db:
-        cursor = await db.execute("INSERT INTO conversations (title) VALUES (?)", (title,))
+        cursor = await db.execute(
+            "INSERT INTO conversations (title, working_dir) VALUES (?, ?)",
+            (title, wd),
+        )
         await db.commit()
-        return {"id": cursor.lastrowid, "title": title}
+        return {"id": cursor.lastrowid, "title": title, "working_dir": wd}
 
 
 @router.get("/conversations/{conv_id}/messages")

@@ -214,7 +214,35 @@ class ToolRegistry:
         self._skill_manager = None  # SkillManager 实例
         self._mcp_tool_defs: List[Dict[str, Any]] = []
         self._skill_tool_defs: List[Dict[str, Any]] = []
+        self._todos_by_conv: Dict[int, List[Dict[str, str]]] = {}
+        self._subagent_runner: Optional[Callable] = None
         self._register_builtin_tools()
+
+    def set_subagent_runner(self, runner: Callable):
+        """注入子智能体执行器（由 AgentCore 提供）"""
+        self._subagent_runner = runner
+
+    def get_todos(self, conversation_id: int) -> List[Dict[str, str]]:
+        return list(self._todos_by_conv.get(conversation_id, []))
+
+    def list_readonly_tools(self) -> List[Dict[str, Any]]:
+        """返回仅含只读/安全工具的 schema 列表（供子智能体无阻塞并行调研使用）"""
+        readonly_names = {
+            "search_knowledge", "get_item", "web_search", "web_fetch",
+            "read_file", "list_dir", "glob_files", "run_python_sandbox", "ocr_image",
+        }
+        result = []
+        for name, tool in self._tools.items():
+            if name in readonly_names:
+                result.append({
+                    "type": "function",
+                    "function": {
+                        "name": tool.name,
+                        "description": tool.description,
+                        "parameters": tool.parameters,
+                    },
+                })
+        return result
 
     def set_mcp_manager(self, mcp_manager):
         """注入 MCP 管理器并注册远程工具定义"""
@@ -315,7 +343,10 @@ class ToolRegistry:
             command_state = None
             if name == "run_command" and conversation_id and user_message_id:
                 command_state = await capture_project_state()
-            result = await tool.handler(**arguments)
+            if name == "update_todos":
+                result = await tool.handler(**arguments, _conversation_id=conversation_id)
+            else:
+                result = await tool.handler(**arguments)
             if command_state is not None:
                 await record_project_changes(
                     conversation_id, user_message_id, command_state
@@ -605,6 +636,51 @@ class ToolRegistry:
             handler=self._tool_add_mcp_server,
         ))
 
+        # --- update_todos ---
+        self.register(ToolDef(
+            name="update_todos",
+            description="维护当前复杂多步任务的执行清单（实时展示进度给用户）。每项含 id、content 和 status（pending/in_progress/completed）。",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "todos": {
+                        "type": "array",
+                        "description": "完整的任务步骤列表",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "id": {"type": "string"},
+                                "content": {"type": "string"},
+                                "status": {"type": "string", "enum": ["pending", "in_progress", "completed"]},
+                            },
+                            "required": ["content", "status"],
+                        },
+                    },
+                },
+                "required": ["todos"],
+            },
+            risk_level="safe",
+            handler=self._tool_update_todos,
+        ))
+
+        # --- spawn_subagent ---
+        self.register(ToolDef(
+            name="spawn_subagent",
+            description="派发独立子智能体并行执行只读调研/检索/代码阅读任务，返回结构化摘要。可传 agent_id 调用用户自定义的子智能体，或留空使用内置通用调研子智能体（可在同一轮并发派发多个）。",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "task": {"type": "string", "description": "清晰、自包含的子任务说明"},
+                    "agent_id": {"type": "string", "description": "可选：调用指定 ID 的自定义子智能体（留空使用内置通用调研子智能体）", "default": ""},
+                    "role": {"type": "string", "description": "子智能体角色定位，如 知识库调研员 / 代码分析员", "default": "调研子智能体"},
+                    "max_rounds": {"type": "integer", "description": "最大工具调用轮数（1-20）", "default": 8},
+                },
+                "required": ["task"],
+            },
+            risk_level="safe",
+            handler=self._tool_spawn_subagent,
+        ))
+
     # === 工具实现 ===
 
     async def _tool_search_knowledge(self, query: str, top_k: int = 5) -> str:
@@ -857,3 +933,34 @@ class ToolRegistry:
             "tools": tools,
             "message": f"MCP 服务器 {name} 已连接，发现 {len(tools)} 个工具",
         }, ensure_ascii=False)
+
+    async def _tool_update_todos(self, todos: list, _conversation_id: int = 0) -> str:
+        valid_statuses = {"pending", "in_progress", "completed"}
+        normalized = []
+        for i, item in enumerate(todos or []):
+            if not isinstance(item, dict):
+                continue
+            content = str(item.get("content") or "").strip()
+            if not content:
+                continue
+            status = str(item.get("status") or "pending").strip().lower()
+            if status not in valid_statuses:
+                status = "pending"
+            normalized.append({
+                "id": str(item.get("id") or f"t{i+1}"),
+                "content": content,
+                "status": status,
+            })
+        self._todos_by_conv[_conversation_id] = normalized
+        done_cnt = sum(1 for t in normalized if t["status"] == "completed")
+        return json.dumps({
+            "status": "ok",
+            "todos": normalized,
+            "summary": f"已更新任务清单：已完成 {done_cnt}/{len(normalized)} 项",
+        }, ensure_ascii=False)
+
+    async def _tool_spawn_subagent(self, task: str, role: str = "调研子智能体", max_rounds: int = 15, agent_id: str = "") -> str:
+        if not self._subagent_runner:
+            return json.dumps({"error": "子智能体执行器未初始化"}, ensure_ascii=False)
+        rounds = max(1, min(int(max_rounds or 15), 50))
+        return await self._subagent_runner(task=task, role=role or "调研子智能体", max_rounds=rounds, agent_id=(agent_id or "").strip())

@@ -12,26 +12,48 @@ let messages = [];  // {role, content}
 let fullAccess = false;
 let welcomeHtmlCache = '';  // 首页 welcome 缓存
 let uploadedFiles = [];  // 已上传到工作目录的文件 [{name, rel_path}]
+let userScrolledUp = false;  // 用户手动上翻时暂停流式自动滚底
 
 /* ====== DOM refs ====== */
 const $ = id => document.getElementById(id);
 
 /* ====== Init ====== */
 document.addEventListener('DOMContentLoaded', () => {
-    // 扩展页 "通过 Agent 添加" 的 prefill：放在最前面，后续初始化出错也不影响填充
     const params = new URLSearchParams(window.location.search);
     const prefill = params.get('prefill');
-    if (prefill) {
-        $('chat-input').value = prefill;
+    const chatInput = $('chat-input');
+    if (prefill && chatInput) {
+        chatInput.value = prefill;
         autoResize();
         window.history.replaceState({}, '', '/chat');
-        $('chat-input').focus();
+        chatInput.focus();
+    } else if (chatInput) {
+        // 切页草稿恢复
+        const draft = sessionStorage.getItem('lfv.draft.chatInput');
+        if (draft) {
+            chatInput.value = draft;
+            autoResize();
+        }
+    }
+    if (chatInput) {
+        chatInput.addEventListener('input', () => {
+            sessionStorage.setItem('lfv.draft.chatInput', chatInput.value);
+        });
+    }
+    // 监听消息区滚动：用户上翻时暂停自动滚底，回到贴底附近恢复
+    const msgContainer = $('chat-messages');
+    if (msgContainer) {
+        msgContainer.addEventListener('scroll', () => {
+            const distToBottom = msgContainer.scrollHeight - msgContainer.scrollTop - msgContainer.clientHeight;
+            userScrolledUp = distToBottom > 64;
+        }, { passive: true });
     }
     // 缓存 welcome HTML（只在首次加载时保存，后续不会丢失）
     const welcomeEl = $('chat-welcome');
     if (welcomeEl) welcomeHtmlCache = welcomeEl.outerHTML;
     loadConversations();
     loadFullAccessState();
+    loadModelSwitcherState();
     // 工作空间弹窗中的 full-access 开关也绑定同步
     const wsToggle = $('workspace-full-access');
     if (wsToggle) {
@@ -39,6 +61,14 @@ document.addEventListener('DOMContentLoaded', () => {
             setAgentFullAccess(this.checked);
         });
     }
+    // 点击外部关闭模型切换浮层
+    document.addEventListener('click', (e) => {
+        const wrap = $('model-switcher');
+        const pop = $('model-switcher-popover');
+        if (wrap && pop && pop.style.display !== 'none' && !wrap.contains(e.target)) {
+            pop.style.display = 'none';
+        }
+    });
 });
 
 function autoResize() {
@@ -67,6 +97,7 @@ function handleInput() {
     autoResize();
     const ta = $('chat-input');
     if (!ta) return;
+    checkVideoUrlHint(ta.value);
     // '/' 仅在开头唤起技能；'@' 在任意位置唤起工作区文件检索
     if (ta.value.startsWith('/')) {
         hideFileSuggestions();
@@ -304,9 +335,9 @@ async function sendMessage() {
     if (sugPanel) sugPanel.style.display = 'none';
     hideFileSuggestions();
 
-    // Hide welcome
+    // 移除欢迎区（避免残留 DOM 触发 :has(.chat-welcome) 导致消息区无法滚动）
     const welcome = $('chat-welcome');
-    if (welcome) welcome.style.display = 'none';
+    if (welcome) welcome.remove();
 
     // Show user message (revert button added after backend confirms)
     const userMsgEl = appendUserMessage(message);
@@ -437,6 +468,10 @@ async function startAgentRun(message, userMsgEl) {
                             statusEl.style.display = 'block';
                             appendProcessEvent(processList, 'status', data);
                             statusEl.innerHTML = `<span class="msg-tool-badge">${escapeHtml(data.label || data.content || '处理中')}</span>`;
+                            break;
+
+                        case 'todos_update':
+                            renderAgentTodos(msgEl, data.todos || []);
                             break;
 
                         case 'confirm_needed':
@@ -584,7 +619,8 @@ function appendUserMessage(text, opts = {}) {
         </div>
     `;
     container.appendChild(div);
-    scrollToBottom();
+    sessionStorage.removeItem('lfv.draft.chatInput');
+    scrollToBottom(true);
     return div;
 }
 
@@ -593,8 +629,8 @@ function createAssistantBubble() {
     const div = document.createElement('div');
     div.className = 'message assistant';
     div.innerHTML = `
-        <div class="message-avatar assistant-avatar">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2L2 7l10 5 10-5-10-5z"/><path d="M2 17l10 5 10-5"/><path d="M2 12l10 5 10-5"/></svg>
+        <div class="message-avatar assistant-avatar" style="background:transparent;border:0;padding:0;overflow:hidden">
+            <img src="/static/img/logo-shiling.svg?v=1" alt="拾零" style="width:100%;height:100%;display:block">
         </div>
         <div class="message-body">
             <div class="msg-thinking" style="display:none">
@@ -833,9 +869,17 @@ async function stopGeneration() {
     toggleStreamUI(false);
 }
 
-function scrollToBottom() {
+function scrollToBottom(force = false) {
     const container = $('chat-messages');
-    if (container) container.scrollTop = container.scrollHeight;
+    if (!container) return;
+    if (force) {
+        userScrolledUp = false;
+        container.scrollTop = container.scrollHeight;
+        return;
+    }
+    if (!userScrolledUp) {
+        container.scrollTop = container.scrollHeight;
+    }
 }
 
 /* ====== Markdown Renderer ====== */
@@ -876,6 +920,8 @@ function toggleHistory() {
     if (panel) panel.classList.toggle('open');
 }
 
+const collapsedHistoryGroups = new Set();
+
 async function loadConversations() {
     try {
         const resp = await fetch('/api/agent/conversations');
@@ -889,18 +935,58 @@ async function loadConversations() {
             list.innerHTML = '<div class="history-empty">暂无历史会话</div>';
             return;
         }
+        // 按工作目录分组（各组按组内最新会话时间排序，组内会话也按时间倒序）
+        const groups = new Map();
         for (const conv of convs) {
-            const item = document.createElement('div');
-            item.className = 'history-item' + (conv.id === conversationId ? ' active' : '');
-            const isRunning = conv.run_status === 'running' || conv.run_status === 'queued';
-            item.innerHTML = `
-                <div class="history-item-copy">
-                    <div class="history-item-title">${isRunning ? '<span class="history-running-dot"></span>' : ''}${escapeHtml(conv.title || '新对话')}</div>
-                </div>
-                <button class="history-delete-btn" onclick="event.stopPropagation();deleteConversation(${conv.id}, this)" title="删除">&times;</button>
-            `;
-            item.onclick = () => loadConversation(conv.id, { closeHistory: true });
-            list.appendChild(item);
+            const key = (conv.working_dir || '').trim();
+            const label = conv.workdir_label || 'workspace';
+            if (!groups.has(key)) {
+                groups.set(key, { key, label, items: [] });
+            }
+            groups.get(key).items.push(conv);
+        }
+        const folderIcon = '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>';
+        for (const group of groups.values()) {
+            const groupEl = document.createElement('div');
+            groupEl.className = 'history-group';
+            const isCollapsed = collapsedHistoryGroups.has(group.key);
+            const header = document.createElement('button');
+            header.type = 'button';
+            header.className = 'history-group-header' + (isCollapsed ? ' collapsed' : '');
+            header.title = group.key || '默认工作目录 workspace/';
+            header.innerHTML = `<span class="history-group-chevron">${isCollapsed ? '▸' : '▾'}</span>${folderIcon}<span class="history-group-name">${escapeHtml(group.label)}</span><span class="history-group-count">${group.items.length}</span>`;
+            const itemsWrap = document.createElement('div');
+            itemsWrap.className = 'history-group-items';
+            if (isCollapsed) itemsWrap.style.display = 'none';
+            header.onclick = () => {
+                if (collapsedHistoryGroups.has(group.key)) {
+                    collapsedHistoryGroups.delete(group.key);
+                    header.classList.remove('collapsed');
+                    header.querySelector('.history-group-chevron').textContent = '▾';
+                    itemsWrap.style.display = '';
+                } else {
+                    collapsedHistoryGroups.add(group.key);
+                    header.classList.add('collapsed');
+                    header.querySelector('.history-group-chevron').textContent = '▸';
+                    itemsWrap.style.display = 'none';
+                }
+            };
+            for (const conv of group.items) {
+                const item = document.createElement('div');
+                item.className = 'history-item' + (conv.id === conversationId ? ' active' : '');
+                const isRunning = conv.run_status === 'running' || conv.run_status === 'queued';
+                item.innerHTML = `
+                    <div class="history-item-copy">
+                        <div class="history-item-title">${isRunning ? '<span class="history-running-dot"></span>' : ''}${escapeHtml(conv.title || '新对话')}</div>
+                    </div>
+                    <button class="history-delete-btn" onclick="event.stopPropagation();deleteConversation(${conv.id}, this)" title="删除">&times;</button>
+                `;
+                item.onclick = () => loadConversation(conv.id, { closeHistory: true });
+                itemsWrap.appendChild(item);
+            }
+            groupEl.appendChild(header);
+            groupEl.appendChild(itemsWrap);
+            list.appendChild(groupEl);
         }
     } catch(e) { console.error('loadConversations error:', e); }
 }
@@ -916,13 +1002,29 @@ async function loadConversation(id, opts = {}) {
         const resp = await fetch(`/api/agent/conversations/${id}/messages`);
         if (!resp.ok) return;
         const data = await resp.json();
+        let lastAssistantEl = null;
+        let lastAssistantTexts = [];
         for (const msg of (data.messages || [])) {
             if (msg.role === 'user') {
+                lastAssistantEl = null;
+                lastAssistantTexts = [];
                 appendUserMessage(msg.content, { id: msg.id, canRevert: !!msg.can_revert });
                 messages.push({ role: 'user', content: msg.content });
             } else if (msg.role === 'assistant') {
-                const msgEl = appendAssistantMessage(msg.content);
-                restoreProcessTrace(msgEl, msg.agent_trace);
+                const partText = (msg.content || '').trim();
+                if (lastAssistantEl) {
+                    // 同一轮多步工具调用产生的连续 assistant 消息合并到同一个回复气泡，避免输出分裂
+                    if (msg.agent_trace) restoreProcessTrace(lastAssistantEl, msg.agent_trace);
+                    if (partText) {
+                        lastAssistantTexts.push(partText);
+                        const contentEl = lastAssistantEl.querySelector('.message-content');
+                        if (contentEl) contentEl.innerHTML = renderMarkdown(lastAssistantTexts.join('\n\n'));
+                    }
+                } else {
+                    lastAssistantEl = appendAssistantMessage(partText);
+                    lastAssistantTexts = partText ? [partText] : [];
+                    restoreProcessTrace(lastAssistantEl, msg.agent_trace);
+                }
                 messages.push({ role: 'assistant', content: msg.content });
             }
         }
@@ -985,6 +1087,7 @@ async function reconnectToRun(runId) {
                         case 'tool_result': statusEl.innerHTML = `<span class="msg-tool-badge done">✓ ${escapeHtml(data.tool || data.content || '完成')}</span>`; appendProcessEvent(processList, 'tool_result', data); break;
                         case 'tool_blocked': statusEl.style.display = 'block'; statusEl.innerHTML = `<span class="msg-tool-badge">${escapeHtml(data.reason || data.tool || '工具已拦截')}</span>`; appendProcessEvent(processList, 'tool_blocked', data); break;
                         case 'status': statusEl.style.display = 'block'; statusEl.innerHTML = `<span class="msg-tool-badge">${escapeHtml(data.label || data.content || '处理中')}</span>`; appendProcessEvent(processList, 'status', data); break;
+                        case 'todos_update': renderAgentTodos(msgEl, data.todos || []); break;
                         case 'confirm_needed': showConfirmDialog(data); appendProcessEvent(processList, 'confirm_needed', data); break;
                         case 'done': if (!contentText && data.content) { contentText = data.content; contentEl.innerHTML = renderMarkdown(contentText); } finishStream(contentText, msgEl); loadConversations(); return;
                         case 'error': appendProcessEvent(processList, 'error', data); contentEl.innerHTML += `<span class="msg-error">❌ ${escapeHtml(data.content || '')}</span>`; finishStream(contentText, msgEl); return;
@@ -1004,8 +1107,8 @@ function appendAssistantMessage(text) {
     const div = document.createElement('div');
     div.className = 'message assistant';
     div.innerHTML = `
-        <div class="message-avatar assistant-avatar">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2L2 7l10 5 10-5-10-5z"/><path d="M2 17l10 5 10-5"/><path d="M2 12l10 5 10-5"/></svg>
+        <div class="message-avatar assistant-avatar" style="background:transparent;border:0;padding:0;overflow:hidden">
+            <img src="/static/img/logo-shiling.svg?v=1" alt="拾零" style="width:100%;height:100%;display:block">
         </div>
         <div class="message-body">
             <details class="msg-process" style="display:none"><summary>执行过程 <span class="msg-process-count"></span></summary><div class="msg-process-list"></div></details>
@@ -1090,126 +1193,129 @@ function exportChat() {
     a.click();
 }
 
-/* ====== Workspace Settings ====== */
-async function openWorkspaceSettings() {
-    $('workspace-modal').style.display = 'flex';
-    // 从设置加载当前值
-    try {
-        const resp = await fetch('/api/settings');
-        if (!resp.ok) return;
-        const data = await resp.json();
-        const agentLlm = data.agent_llm || {};
-        const perm = data.agent_permission || {};
-        const modelInput = $('agent-model');
-        const roundsInput = $('max-rounds');
-        const wsAccess = $('workspace-full-access');
-        const dirInput = $('workspace-dir');
-        if (modelInput) modelInput.value = agentLlm.model || '';
-        if (roundsInput) roundsInput.value = agentLlm.max_tool_rounds || 10;
-        if (wsAccess) wsAccess.checked = !!perm.full_access;
-        if (dirInput) dirInput.value = perm.working_dir || '';
-    } catch(e) { console.error('加载工作空间设置失败:', e); }
-}
-function closeWorkspaceSettings() {
-    $('workspace-modal').style.display = 'none';
+/* ====== Agent Todo Progress Card ====== */
+function renderAgentTodos(msgEl, todos) {
+    if (!msgEl || !Array.isArray(todos) || !todos.length) return;
+    const body = msgEl.querySelector('.message-body');
+    if (!body) return;
+    let card = body.querySelector('.agent-todo-card');
+    if (!card) {
+        card = document.createElement('div');
+        card.className = 'agent-todo-card';
+        const contentEl = body.querySelector('.message-content');
+        body.insertBefore(card, contentEl || null);
+    }
+    const done = todos.filter(t => t.status === 'completed').length;
+    const itemsHtml = todos.map(t => {
+        const icon = t.status === 'completed' ? '✓' : (t.status === 'in_progress' ? '◐' : '○');
+        return `<div class="agent-todo-item status-${escapeHtml(t.status || 'pending')}"><span class="todo-icon">${icon}</span><span class="todo-text">${escapeHtml(t.content || '')}</span></div>`;
+    }).join('');
+    card.innerHTML = `<div class="agent-todo-head"><span>任务进度</span><span class="agent-todo-count">${done}/${todos.length}</span></div><div class="agent-todo-list">${itemsHtml}</div>`;
 }
 
-async function fetchWorkspaceModels(btn) {
-    btn.disabled = true;
+/* ====== Inline Working Directory Switcher ====== */
+let currentWorkdirValue = '';
+
+function updateWorkdirLabel(rawDir) {
+    const label = $('workdir-switcher-label');
+    const btn = $('workdir-switcher-btn');
+    const clean = (rawDir || '').trim();
+    currentWorkdirValue = clean;
+    if (label) {
+        if (!clean) {
+            label.textContent = 'workspace';
+        } else {
+            const segs = clean.replace(/[\\/]+$/, '').split(/[\\/]/).filter(Boolean);
+            label.textContent = segs[segs.length - 1] || clean;
+        }
+    }
+    if (btn) btn.title = clean ? `当前工作目录：${clean}` : '当前工作目录：默认 workspace/';
+}
+
+function toggleWorkdirPopover(e) {
+    if (e) e.stopPropagation();
+    const pop = $('workdir-popover');
+    const modelPop = $('model-switcher-popover');
+    if (modelPop) modelPop.style.display = 'none';
+    if (!pop) return;
+    const isOpen = pop.style.display === 'block';
+    pop.style.display = isOpen ? 'none' : 'block';
+    if (!isOpen) {
+        const input = $('workdir-inline-input');
+        if (input) {
+            input.value = currentWorkdirValue;
+            setTimeout(() => input.focus(), 20);
+        }
+    }
+}
+
+async function saveInlineWorkdir() {
+    const input = $('workdir-inline-input');
+    const hint = $('workdir-popover-hint');
+    const val = input ? input.value.trim() : '';
     try {
-        // 从当前设置获取 agent_llm 的 base_url 和 api_key
-        const settingsResp = await fetch('/api/settings');
-        if (!settingsResp.ok) { btn.disabled = false; return; }
-        const settings = await settingsResp.json();
-        const agentLlm = settings.agent_llm || {};
-        const baseUrl = agentLlm.base_url || '';
-        const apiKey = agentLlm.api_key || '';
-        
-        const resp = await fetch('/api/settings/models', {
+        const resp = await fetch('/api/settings/working-dir', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-                base_url: baseUrl,
-                api_key: apiKey,
-                section: 'agent_llm'
-            })
+            body: JSON.stringify({ working_dir: val }),
         });
-        if (!resp.ok) { btn.disabled = false; return; }
-        const data = await resp.json();
-        if (data.error) {
-            console.warn('获取模型列表:', data.error);
+        const data = await resp.json().catch(() => ({}));
+        if (!resp.ok) {
+            if (hint) { hint.textContent = data.detail || '保存失败'; hint.style.color = '#d9483b'; }
+            return;
         }
-        const datalist = $('workspace-agent-models');
-        if (datalist) {
-            datalist.innerHTML = (data.models || []).map(m => `<option value="${m}">`).join('');
-        }
-    } catch(e) { console.error(e); }
-    btn.disabled = false;
+        updateWorkdirLabel(data.working_dir || '');
+        if (hint) { hint.textContent = `已切换至 ${data.resolved_dir || 'workspace/'}`; hint.style.color = ''; }
+        const pop = $('workdir-popover');
+        if (pop) pop.style.display = 'none';
+    } catch (e) {
+        if (hint) { hint.textContent = '保存失败: ' + e.message; hint.style.color = '#d9483b'; }
+    }
 }
 
-async function saveWorkspaceSettings() {
-    const modelInput = $('agent-model');
-    const roundsInput = $('max-rounds');
-    const wsAccess = $('workspace-full-access');
-    const dirInput = $('workspace-dir');
-    
-    const payload = {};
-    
-    // 保存模型和轮数
-    const agentLlm = {};
-    if (modelInput && modelInput.value) agentLlm.model = modelInput.value;
-    if (roundsInput && roundsInput.value) agentLlm.max_tool_rounds = parseInt(roundsInput.value) || 10;
-    if (Object.keys(agentLlm).length) payload.agent_llm = agentLlm;
-    
-    // 保存工作目录与完全访问
-    const perm = {};
-    if (dirInput) perm.working_dir = dirInput.value.trim();
-    if (wsAccess) {
-        perm.full_access = wsAccess.checked;
-        fullAccess = wsAccess.checked;
-        const inputToggle = $('agent-full-access');
-        if (inputToggle) inputToggle.checked = wsAccess.checked;
-    }
-    if (Object.keys(perm).length) payload.agent_permission = perm;
-    
-    try {
-        const resp = await fetch('/api/settings', {
-            method: 'PUT',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(payload)
-        });
-        if (wsAccess && wsAccess.checked && resp.ok) {
-            // 工作空间设置中开启完全访问后，关闭可能存在的确认框
-            const panel = $('chat-confirm');
-            if (panel) panel.style.display = 'none';
-            window._pendingCallId = '';
-        }
-    } catch(e) { console.error('保存设置失败:', e); }
+async function resetInlineWorkdir() {
+    const input = $('workdir-inline-input');
+    if (input) input.value = '';
+    await saveInlineWorkdir();
+}
 
-    closeWorkspaceSettings();
+async function browseInlineWorkdir(btn) {
+    const hint = $('workdir-popover-hint');
+    const input = $('workdir-inline-input');
+    if (btn) { btn.disabled = true; btn.textContent = '等待选择...'; }
+    if (hint) { hint.textContent = '请在弹出的系统文件夹选择框中选取目录...'; hint.style.color = ''; }
+    try {
+        const resp = await fetch('/api/settings/browse-folder', { method: 'POST' });
+        const data = await resp.json().catch(() => ({}));
+        if (data.path && input) {
+            input.value = data.path;
+            await saveInlineWorkdir();
+        } else if (hint) {
+            hint.textContent = '已取消选择';
+        }
+    } catch (e) {
+        if (hint) { hint.textContent = '打开文件夹弹窗失败: ' + e.message; hint.style.color = '#d9483b'; }
+    } finally {
+        if (btn) { btn.disabled = false; btn.textContent = '浏览...'; }
+    }
 }
 
 /* ====== Full Access Toggle ====== */
 function setAgentFullAccess(checked) {
     fullAccess = checked;
-    // 同步到设置
     fetch('/api/settings', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ agent_permission: { full_access: checked } })
     }).then(resp => {
         if (checked && resp.ok) {
-            // 开启完全访问后，后端会自动批准当前待确认的调用；关闭确认框
             const panel = $('chat-confirm');
             if (panel) panel.style.display = 'none';
             window._pendingCallId = '';
         }
     }).catch(e => console.error('同步完全访问设置失败:', e));
-    // 同步两个开关
     const inputToggle = $('agent-full-access');
-    const wsToggle = $('workspace-full-access');
     if (inputToggle) inputToggle.checked = checked;
-    if (wsToggle) wsToggle.checked = checked;
 }
 
 async function loadFullAccessState() {
@@ -1217,14 +1323,21 @@ async function loadFullAccessState() {
         const resp = await fetch('/api/settings');
         if (!resp.ok) return;
         const data = await resp.json();
-        const fa = data.agent_permission && data.agent_permission.full_access;
-        fullAccess = !!fa;
+        const perm = data.agent_permission || {};
+        fullAccess = !!perm.full_access;
         const inputToggle = $('agent-full-access');
-        const wsToggle = $('workspace-full-access');
         if (inputToggle) inputToggle.checked = fullAccess;
-        if (wsToggle) wsToggle.checked = fullAccess;
+        updateWorkdirLabel(perm.working_dir || '');
     } catch(e) { /* ignore */ }
 }
+
+document.addEventListener('click', (e) => {
+    const wd = $('workdir-switcher');
+    const pop = $('workdir-popover');
+    if (wd && pop && pop.style.display === 'block' && !wd.contains(e.target)) {
+        pop.style.display = 'none';
+    }
+});
 
 /* ====== File Upload（真实上传到工作目录，可累加、可删除）====== */
 async function handleFileUpload(event) {
@@ -1273,5 +1386,269 @@ function renderUploadedFiles() {
 function removeUploadedFile(idx) {
     uploadedFiles.splice(idx, 1);
     renderUploadedFiles();
+}
+
+/* ====== Inline Model Switcher (ZCode 2-Level Flyout) ====== */
+let modelSwitcherData = { providers: [], activeProviderId: '', activeModel: '', viewingProviderId: '' };
+
+function shortModelName(name) {
+    if (!name) return '未配置模型';
+    const idx = name.lastIndexOf('/');
+    return idx >= 0 && name.length > 26 ? name.slice(idx + 1) : name;
+}
+
+function isVisionModel(name) {
+    return /(vl|vision|omni|gemini|gpt-4o|gpt-5|gpt-6|claude-3|claude-4|kimi|glm-4v|glm-5|qwen3|qwen2\.5-vl|minimax)/i.test(name || '');
+}
+
+async function loadModelSwitcherState() {
+    try {
+        const resp = await fetch('/api/settings');
+        if (!resp.ok) return;
+        const data = await resp.json();
+        const agentLlm = data.agent_llm || {};
+        const providers = (data.providers || []).filter(p => p && p.enabled !== false);
+        const activePid = agentLlm.provider_id || (providers[0] ? providers[0].id : '');
+        modelSwitcherData = {
+            providers,
+            activeProviderId: agentLlm.provider_id || '',
+            activeModel: agentLlm.model || '',
+            viewingProviderId: activePid,
+        };
+        updateModelSwitcherLabel();
+    } catch (e) {
+        console.error('加载模型切换器失败:', e);
+    }
+}
+
+function updateModelSwitcherLabel() {
+    const label = $('model-switcher-label');
+    if (!label) return;
+    const activeP = modelSwitcherData.providers.find(p => p.id === modelSwitcherData.activeProviderId);
+    const modelShort = shortModelName(modelSwitcherData.activeModel);
+    label.textContent = activeP ? `${activeP.name} · ${modelShort}` : modelShort;
+    label.title = activeP
+        ? `${activeP.name} / ${modelSwitcherData.activeModel}`
+        : modelSwitcherData.activeModel;
+}
+
+async function toggleModelSwitcher(event) {
+    if (event) event.stopPropagation();
+    const pop = $('model-switcher-popover');
+    if (!pop) return;
+    const opening = pop.style.display === 'none' || !pop.style.display;
+    if (!opening) {
+        pop.style.display = 'none';
+        const fly = $('model-provider-flyout');
+        if (fly) fly.style.display = 'none';
+        return;
+    }
+    await loadModelSwitcherState();
+    pop.style.display = 'flex';
+    const fly = $('model-provider-flyout');
+    if (fly) fly.style.display = modelSwitcherData.providers.length > 0 ? 'flex' : 'none';
+    renderProviderFlyout();
+    const search = $('model-switcher-search');
+    if (search) {
+        search.value = '';
+        search.focus();
+    }
+    renderModelSwitcherList('');
+}
+
+function openProviderFlyout() {
+    const fly = $('model-provider-flyout');
+    if (fly) {
+        renderProviderFlyout();
+        fly.style.display = 'flex';
+    }
+}
+
+function toggleProviderFlyout(event) {
+    if (event) event.stopPropagation();
+    const fly = $('model-provider-flyout');
+    if (!fly) return;
+    const show = fly.style.display === 'none' || !fly.style.display;
+    if (show) renderProviderFlyout();
+    fly.style.display = show ? 'flex' : 'none';
+}
+
+function renderProviderFlyout() {
+    const list = $('model-provider-list');
+    if (!list) return;
+    const providers = modelSwitcherData.providers || [];
+    if (!providers.length) {
+        list.innerHTML = '<div class="model-switcher-empty">暂无预置供应商</div>';
+        return;
+    }
+    const cubeSvg = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/></svg>';
+    list.innerHTML = providers.map(p => {
+        const isViewing = p.id === modelSwitcherData.viewingProviderId;
+        const isActive = p.id === modelSwitcherData.activeProviderId;
+        return `<button type="button" class="model-provider-row${isViewing ? ' viewing' : ''}${isActive ? ' active' : ''}" data-pid="${escapeHtml(p.id)}">
+            <span class="model-provider-row-left">${cubeSvg}<span class="model-provider-row-name">${escapeHtml(p.name || p.id)}</span><span class="model-api-pill">API</span></span>
+            ${isActive ? '<span class="model-item-check">✓</span>' : ''}
+        </button>`;
+    }).join('');
+
+    list.querySelectorAll('.model-provider-row').forEach(btn => {
+        const selectView = () => {
+            modelSwitcherData.viewingProviderId = btn.dataset.pid || '';
+            renderProviderFlyout();
+            const search = $('model-switcher-search');
+            renderModelSwitcherList(search ? search.value : '');
+        };
+        btn.onclick = (e) => { e.stopPropagation(); selectView(); };
+    });
+}
+
+function renderModelSwitcherList(query) {
+    const list = $('model-switcher-list');
+    const titleEl = $('model-current-provider-name');
+    if (!list) return;
+    const q = (query || '').trim().toLowerCase();
+
+    const viewingProvider = (modelSwitcherData.providers || []).find(
+        p => p.id === modelSwitcherData.viewingProviderId
+    ) || modelSwitcherData.providers[0] || null;
+
+    if (titleEl) {
+        titleEl.textContent = viewingProvider ? (viewingProvider.name || viewingProvider.id) : '当前默认配置';
+    }
+
+    let models = [];
+    let favs = new Set();
+    let targetPid = '';
+
+    if (viewingProvider) {
+        targetPid = viewingProvider.id;
+        const favArr = Array.isArray(viewingProvider.favorite_models) ? viewingProvider.favorite_models : [];
+        const allArr = Array.isArray(viewingProvider.models) ? viewingProvider.models : [];
+        favs = new Set(favArr);
+        models = Array.from(new Set([...favArr, ...allArr])).filter(Boolean);
+    } else if (modelSwitcherData.activeModel) {
+        targetPid = modelSwitcherData.activeProviderId || '';
+        models = [modelSwitcherData.activeModel];
+    }
+
+    const filtered = q ? models.filter(m => m.toLowerCase().includes(q)) : models;
+
+    if (!filtered.length) {
+        list.innerHTML = '<div class="model-switcher-empty">该供应商下暂无匹配模型，可点击左侧「管理模型」添加或拉取。</div>';
+        return;
+    }
+
+    const visionSet = new Set(Array.isArray(viewingProvider && viewingProvider.vision_models) ? viewingProvider.vision_models : []);
+    list.innerHTML = filtered.slice(0, 60).map(m => {
+        const isActive = m === modelSwitcherData.activeModel && (!targetPid || targetPid === modelSwitcherData.activeProviderId);
+        const star = favs.has(m) ? '<span class="model-fav-star" title="常用模型">★</span>' : '';
+        const hasVision = viewingProvider ? visionSet.has(m) : isVisionModel(m);
+        const visionBadge = hasVision ? '<span class="model-cap-pill" title="已标记支持原生视觉直传">视觉</span>' : '';
+        return `<button type="button" class="model-switcher-item${isActive ? ' active' : ''}" data-pid="${escapeHtml(targetPid)}" data-model="${escapeHtml(m)}">
+            <span class="model-item-main"><span class="model-item-name">${star}${escapeHtml(m)}</span>${visionBadge}</span>
+            ${isActive ? '<span class="model-item-check">✓</span>' : ''}
+        </button>`;
+    }).join('');
+
+    list.querySelectorAll('.model-switcher-item').forEach(btn => {
+        btn.onclick = () => selectInlineModel(btn.dataset.pid || '', btn.dataset.model || '');
+    });
+}
+
+async function selectInlineModel(providerId, modelName) {
+    if (!modelName) return;
+    try {
+        const resp = await fetch('/api/settings/agent-model', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                provider_id: providerId || null,
+                model: modelName,
+            }),
+        });
+        if (!resp.ok) {
+            const err = await resp.json().catch(() => ({}));
+            alert('切换模型失败: ' + (err.detail || resp.status));
+            return;
+        }
+        modelSwitcherData.activeProviderId = providerId;
+        modelSwitcherData.viewingProviderId = providerId;
+        modelSwitcherData.activeModel = modelName;
+        updateModelSwitcherLabel();
+        const wsModel = $('agent-model');
+        if (wsModel) wsModel.value = modelName;
+        const pop = $('model-switcher-popover');
+        if (pop) pop.style.display = 'none';
+        const fly = $('model-provider-flyout');
+        if (fly) fly.style.display = 'none';
+    } catch (e) {
+        alert('切换模型出错: ' + e.message);
+    }
+}
+
+/* ====== Quick Video URL Detection & Ingest ====== */
+let detectedVideoUrl = '';
+let dismissedVideoUrl = '';
+
+function checkVideoUrlHint(text) {
+    const bar = $('url-quick-bar');
+    if (!bar) return;
+    const match = (text || '').match(/https?:\/\/[^\s<>"']*(?:bilibili\.com|b23\.tv|douyin\.com|iesdouyin\.com)[^\s<>"']*/i);
+    const url = match ? match[0].replace(/[.,;!?]+$/, '') : '';
+    if (!url || url === dismissedVideoUrl) {
+        bar.style.display = 'none';
+        detectedVideoUrl = '';
+        return;
+    }
+    detectedVideoUrl = url;
+    const label = $('url-quick-label');
+    if (label) {
+        const platform = /bilibili|b23\.tv/i.test(url) ? 'B站' : '抖音';
+        label.textContent = `检测到${platform}链接，是否直接总结沉淀到知识库？`;
+    }
+    bar.style.display = 'flex';
+}
+
+function dismissDetectedUrl() {
+    dismissedVideoUrl = detectedVideoUrl;
+    const bar = $('url-quick-bar');
+    if (bar) bar.style.display = 'none';
+}
+
+async function quickIngestDetectedUrl() {
+    if (!detectedVideoUrl) return;
+    const btn = $('url-quick-ingest');
+    const targetUrl = detectedVideoUrl;
+    if (btn) { btn.disabled = true; btn.textContent = '提交中...'; }
+    try {
+        const resp = await fetch('/api/pipeline/submit', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ url: targetUrl, mode: 'auto', template: 'knowledge' }),
+        });
+        if (!resp.ok) throw new Error('HTTP ' + resp.status);
+        const data = await resp.json();
+        if (data.task_id) {
+            localStorage.setItem('lfv.pipelineTaskId', String(data.task_id));
+        }
+        const label = $('url-quick-label');
+        if (label) {
+            const href = data.task_id ? `/submit?task_id=${data.task_id}` : '/submit';
+            label.innerHTML = `✓ 已提交后台总结任务 (#${data.task_id || ''}) · <a href="${href}" style="color:var(--accent);text-decoration:underline">查看进度</a>`;
+        }
+        const ta = $('chat-input');
+        if (ta && ta.value.trim() === targetUrl) {
+            ta.value = '';
+            autoResize();
+        }
+        setTimeout(() => {
+            const bar = $('url-quick-bar');
+            if (bar) bar.style.display = 'none';
+        }, 5000);
+    } catch (e) {
+        alert('提交总结任务失败: ' + e.message);
+    } finally {
+        if (btn) { btn.disabled = false; btn.textContent = '直接总结入库'; }
+    }
 }
 
