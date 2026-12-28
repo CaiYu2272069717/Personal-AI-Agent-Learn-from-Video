@@ -10,17 +10,27 @@
       <p class="page-subtitle">你的所有已处理内容，可搜索、可整理。</p>
     </div>
 
-    <div class="search-wrapper">
-      <svg class="search-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
-      <input type="text" class="search-input" id="library-search" placeholder="搜索标题、内容、标签..." onkeydown="if(event.key==='Enter')searchLibrary()">
+    <div class="search-wrapper" style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:16px">
+      <div style="position:relative;flex:1;min-width:240px">
+        <svg class="search-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+        <input type="text" class="search-input" id="library-search" placeholder="模糊搜索标题、标签、作者、笔记内容（支持空格多词）..." oninput="onLibrarySearchInput()" onkeydown="if(event.key==='Enter'){clearTimeout(searchTimer);searchLibrary();}">
+        <button type="button" id="library-search-clear" onclick="clearLibrarySearch()" style="display:none;position:absolute;right:10px;top:50%;transform:translateY(-50%);border:none;background:none;color:var(--text-tertiary);cursor:pointer;font-size:16px;padding:2px 6px" title="清空搜索">&times;</button>
+      </div>
+      <div id="library-source-filters" style="display:flex;gap:6px;flex-wrap:wrap">
+        <button type="button" class="btn btn-primary btn-xs" data-source="" onclick="setSourceFilter('', this)">全部</button>
+        <button type="button" class="btn btn-outline btn-xs" data-source="bilibili" onclick="setSourceFilter('bilibili', this)">B站</button>
+        <button type="button" class="btn btn-outline btn-xs" data-source="douyin" onclick="setSourceFilter('douyin', this)">抖音</button>
+        <button type="button" class="btn btn-outline btn-xs" data-source="article" onclick="setSourceFilter('article', this)">文章</button>
+        <button type="button" class="btn btn-outline btn-xs" data-source="local" onclick="setSourceFilter('local', this)">本地</button>
+      </div>
     </div>
 
     <div class="library-grid" id="library-grid"></div>
 
     <div class="empty-state" id="library-empty">
       <div class="empty-state-icon">&#x1F4DA;</div>
-      <h3>知识库为空</h3>
-      <p>提交视频或文章链接，开始积累你的知识。</p>
+      <h3 id="library-empty-title">知识库为空</h3>
+      <p id="library-empty-desc">提交视频或文章链接，开始积累你的知识。</p>
     </div>
   </div>
 </main>
@@ -39,28 +49,76 @@
 
 {% block scripts %}
 <script>
+let currentSource = '';
+let searchTimer = null;
+
 loadItems();
 
-async function loadItems(q) {
-  const url = q ? `/api/knowledge/items?q=${encodeURIComponent(q)}` : '/api/knowledge/items';
+function splitTags(raw) {
+  return String(raw || '')
+    .split(/[,，、;；|\n\r]+/)
+    .map(t => t.replace(/^(?:\d+[.、)\s]+|[-•*#\s]+)/, '').trim())
+    .filter(Boolean);
+}
+
+async function loadItems(q, source) {
+  const query = q !== undefined ? q : document.getElementById('library-search').value.trim();
+  const src = source !== undefined ? source : currentSource;
+  const params = new URLSearchParams();
+  if (query) params.set('q', query);
+  if (src) params.set('source', src);
+  const url = '/api/knowledge/items' + (params.toString() ? '?' + params.toString() : '');
   try {
     const resp = await fetch(url);
     const data = await resp.json();
-    renderItems(data.items || []);
-  } catch(e) { renderItems([]); }
+    renderItems(data.items || [], Boolean(query || src));
+  } catch(e) { renderItems([], Boolean(query || src)); }
+}
+
+function onLibrarySearchInput() {
+  const val = document.getElementById('library-search').value.trim();
+  const clearBtn = document.getElementById('library-search-clear');
+  if (clearBtn) clearBtn.style.display = val ? 'block' : 'none';
+  clearTimeout(searchTimer);
+  searchTimer = setTimeout(() => loadItems(val, currentSource), 240);
+}
+
+function clearLibrarySearch() {
+  const input = document.getElementById('library-search');
+  input.value = '';
+  const clearBtn = document.getElementById('library-search-clear');
+  if (clearBtn) clearBtn.style.display = 'none';
+  loadItems('', currentSource);
+  input.focus();
+}
+
+function setSourceFilter(src, btn) {
+  currentSource = src;
+  document.querySelectorAll('#library-source-filters button').forEach(b => {
+    b.className = b === btn ? 'btn btn-primary btn-xs' : 'btn btn-outline btn-xs';
+  });
+  loadItems(document.getElementById('library-search').value.trim(), currentSource);
 }
 
 function searchLibrary() {
-  loadItems(document.getElementById('library-search').value.trim());
+  loadItems(document.getElementById('library-search').value.trim(), currentSource);
 }
 
-function renderItems(items) {
+function renderItems(items, isFiltered) {
   const grid = document.getElementById('library-grid');
   const empty = document.getElementById('library-empty');
-  if (!items.length) { grid.innerHTML = ''; empty.style.display = ''; return; }
+  if (!items.length) {
+    grid.innerHTML = '';
+    empty.style.display = '';
+    const t = document.getElementById('library-empty-title');
+    const d = document.getElementById('library-empty-desc');
+    if (t) t.textContent = isFiltered ? '未找到匹配内容' : '知识库为空';
+    if (d) d.textContent = isFiltered ? '可以尝试减少关键词或切换来源筛选。' : '提交视频或文章链接，开始积累你的知识。';
+    return;
+  }
   empty.style.display = 'none';
   grid.innerHTML = items.map(item => {
-    const tags = (item.tags||'').split(',').filter(Boolean).slice(0,3);
+    const tags = splitTags(item.tags).slice(0, 5);
     const preview = (item.summary_md||'').slice(0,120);
     const date = item.created_at ? new Date(item.created_at).toLocaleDateString('zh-CN') : '';
     return `

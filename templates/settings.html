@@ -26,7 +26,7 @@
             <div class="settings-section-icon" style="background:rgba(223,79,46,.12)">&#x1F50C;</div>
             <div>
               <div class="settings-section-title">多供应商模型池（对话框快捷切换）</div>
-              <div class="text-sm text-muted" style="font-size:12px">预先配置多个 OpenAI 兼容供应商，在聊天输入框左下角即可一键切换 Agent 模型。</div>
+              <div class="text-sm text-muted" style="font-size:12px">支持 OpenAI Chat、OpenAI Responses 与 Anthropic 协议，Base URL 自动补全 /v1，支持自定义请求头。</div>
             </div>
           </div>
           <div style="display:flex;align-items:center;gap:8px">
@@ -77,9 +77,19 @@
           <div class="settings-section-title">总结 LLM</div>
         </div>
         <div class="settings-section-body">
-          <div class="form-group">
-            <label class="form-label">Base URL</label>
-            <input type="text" class="form-input" data-path="llm.base_url">
+          <div style="display:grid;grid-template-columns:160px 1fr;gap:var(--space-4)">
+            <div class="form-group">
+              <label class="form-label">接口协议</label>
+              <select class="form-select" data-path="llm.api_type">
+                <option value="openai-chat">OpenAI Chat</option>
+                <option value="openai-responses">OpenAI Responses</option>
+                <option value="anthropic">Anthropic</option>
+              </select>
+            </div>
+            <div class="form-group">
+              <label class="form-label">Base URL</label>
+              <input type="text" class="form-input" data-path="llm.base_url" placeholder="https://api.example.com/v1（未带 /v1 自动补全）">
+            </div>
           </div>
           <div style="display:grid;grid-template-columns:1fr 1fr;gap:var(--space-4)">
             <div class="form-group">
@@ -99,6 +109,10 @@
               </div>
             </div>
           </div>
+          <div class="form-group" style="margin-bottom:0">
+            <label class="form-label">自定义请求头（可选，每行 Key: Value）</label>
+            <textarea class="form-input" rows="2" data-path="llm.custom_headers" data-format="headers" placeholder="X-Title: Shiling&#10;HTTP-Referer: https://example.com" style="font-family:var(--font-mono);font-size:12px;resize:vertical"></textarea>
+          </div>
         </div>
       </div>
 
@@ -109,9 +123,19 @@
           <div class="settings-section-title">Agent LLM</div>
         </div>
         <div class="settings-section-body">
-          <div class="form-group">
-            <label class="form-label">Base URL</label>
-            <input type="text" class="form-input" data-path="agent_llm.base_url">
+          <div style="display:grid;grid-template-columns:160px 1fr;gap:var(--space-4)">
+            <div class="form-group">
+              <label class="form-label">接口协议</label>
+              <select class="form-select" data-path="agent_llm.api_type">
+                <option value="openai-chat">OpenAI Chat</option>
+                <option value="openai-responses">OpenAI Responses</option>
+                <option value="anthropic">Anthropic</option>
+              </select>
+            </div>
+            <div class="form-group">
+              <label class="form-label">Base URL</label>
+              <input type="text" class="form-input" data-path="agent_llm.base_url" placeholder="https://api.example.com/v1（末尾加 # 可禁止自动补全）">
+            </div>
           </div>
           <div style="display:grid;grid-template-columns:1fr 1fr;gap:var(--space-4)">
             <div class="form-group">
@@ -131,10 +155,21 @@
               </div>
             </div>
           </div>
-          <div class="form-group">
-            <label class="form-label">最大工具调用轮数</label>
-            <input type="number" class="form-input" data-path="agent_llm.max_tool_rounds" min="0" max="200" placeholder="100">
-            <div class="form-hint">默认 100 轮（填 0 或留空均按 100 轮处理，避免复杂多步任务中途截断）。</div>
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:var(--space-4)">
+            <div class="form-group">
+              <label class="form-label">最大工具调用轮数</label>
+              <input type="number" class="form-input" data-path="agent_llm.max_tool_rounds" min="0" max="200" placeholder="100">
+              <div class="form-hint">默认 100 轮（填 0 按 100 处理）。</div>
+            </div>
+            <div class="form-group">
+              <label class="form-label">最大上下文长度 (tokens)</label>
+              <input type="number" class="form-input" data-path="agent_llm.max_context_tokens" min="16000" max="1000000" step="8000" placeholder="64000">
+              <div class="form-hint">也可在对话页底部直接拖动滑块调节。</div>
+            </div>
+          </div>
+          <div class="form-group" style="margin-bottom:0">
+            <label class="form-label">自定义请求头（可选，每行 Key: Value）</label>
+            <textarea class="form-input" rows="2" data-path="agent_llm.custom_headers" data-format="headers" placeholder="X-Custom-Header: value" style="font-family:var(--font-mono);font-size:12px;resize:vertical"></textarea>
           </div>
         </div>
       </div>
@@ -333,18 +368,24 @@ function renderProvidersList() {
     container.innerHTML = '<p class="text-sm text-muted">暂未添加预置供应商。点击右上角「+ 添加供应商」后，即可在对话页左下角随时切换不同供应商和模型。</p>';
     return;
   }
+  const apiLabels = { 'openai-chat': 'Chat', 'openai-responses': 'Responses', 'anthropic': 'Anthropic' };
   container.innerHTML = providersState.map((p, idx) => {
     const isOpen = expandedProviderIds.has(p.id);
     const modelCount = (p.models || []).length;
     const title = (p.name || '').trim() || '未命名供应商';
+    const apiType = p.api_type || 'openai-chat';
     const hostPreview = (p.base_url || '').replace(/^https?:\/\//, '').slice(0, 36);
+    const headerRows = Array.isArray(p._headerRows)
+      ? p._headerRows
+      : Object.entries(p.custom_headers || {}).map(([k, v]) => ({ k, v }));
+    p._headerRows = headerRows;
     return `
     <div class="provider-card${isOpen ? ' expanded' : ' collapsed'}" data-idx="${idx}">
       <div class="provider-card-summary" onclick="toggleProviderCard('${escAttr(p.id)}')">
         <div class="provider-summary-left">
           <span class="provider-chevron">${isOpen ? '▾' : '▸'}</span>
           <span class="provider-summary-name">${escAttr(title)}</span>
-          <span class="model-api-pill">API</span>
+          <span class="model-api-pill">${apiLabels[apiType] || 'Chat'}</span>
           <span class="provider-summary-meta">${modelCount} 个模型${hostPreview ? ' · ' + escAttr(hostPreview) : ''}</span>
         </div>
         <div class="provider-summary-actions" onclick="event.stopPropagation()">
@@ -354,13 +395,21 @@ function renderProvidersList() {
         </div>
       </div>
       <div class="provider-card-body" style="display:${isOpen ? 'block' : 'none'}">
-        <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:12px;margin-top:10px">
+        <div style="display:grid;grid-template-columns:1fr 165px 1.2fr 1fr;gap:10px;margin-top:10px">
           <div class="form-group" style="margin-bottom:0">
             <label class="form-label">供应商名称</label>
-            <input type="text" class="form-input" value="${escAttr(p.name)}" placeholder="如 DeepSeek / SiliconFlow" oninput="providersState[${idx}].name=this.value">
+            <input type="text" class="form-input" value="${escAttr(p.name)}" placeholder="如 DeepSeek / Claude" oninput="providersState[${idx}].name=this.value">
           </div>
           <div class="form-group" style="margin-bottom:0">
-            <label class="form-label">Base URL</label>
+            <label class="form-label">接口协议</label>
+            <select class="form-select" onchange="providersState[${idx}].api_type=this.value;renderProvidersList()">
+              <option value="openai-chat"${apiType==='openai-chat'?' selected':''}>OpenAI Chat</option>
+              <option value="openai-responses"${apiType==='openai-responses'?' selected':''}>OpenAI Responses</option>
+              <option value="anthropic"${apiType==='anthropic'?' selected':''}>Anthropic</option>
+            </select>
+          </div>
+          <div class="form-group" style="margin-bottom:0">
+            <label class="form-label">Base URL（未带 /v1 自动补全）</label>
             <input type="text" class="form-input" value="${escAttr(p.base_url)}" placeholder="https://api.example.com/v1" oninput="providersState[${idx}].base_url=this.value">
           </div>
           <div class="form-group" style="margin-bottom:0">
@@ -370,7 +419,21 @@ function renderProvidersList() {
         </div>
         <div class="form-group" style="margin-top:10px;margin-bottom:0">
           <label class="form-label">常用/可用模型（逗号分隔，拉取后自动填充，对话页直接显示）</label>
-          <input type="text" class="form-input" value="${escAttr((p.models || []).join(', '))}" placeholder="deepseek-ai/DeepSeek-V3, Qwen/Qwen2.5-72B-Instruct" onchange="providersState[${idx}].models=this.value.split(',').map(s=>s.trim()).filter(Boolean);renderProvidersList()" oninput="providersState[${idx}].models=this.value.split(',').map(s=>s.trim()).filter(Boolean)">
+          <input type="text" class="form-input" value="${escAttr((p.models || []).join(', '))}" placeholder="deepseek-ai/DeepSeek-V3, claude-sonnet-4-5" onchange="providersState[${idx}].models=this.value.split(',').map(s=>s.trim()).filter(Boolean);renderProvidersList()" oninput="providersState[${idx}].models=this.value.split(',').map(s=>s.trim()).filter(Boolean)">
+        </div>
+        <div class="form-group" style="margin-top:10px;margin-bottom:0">
+          <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:4px">
+            <label class="form-label" style="margin-bottom:0">自定义请求头（可选）</label>
+            <button type="button" class="btn btn-outline btn-xs" onclick="addProviderHeader(${idx})">+ 添加请求头</button>
+          </div>
+          ${headerRows.length ? `<div style="display:flex;flex-direction:column;gap:6px">
+            ${headerRows.map((h, hIdx) => `
+              <div style="display:grid;grid-template-columns:1fr 1.5fr auto;gap:6px;align-items:center">
+                <input type="text" class="form-input" value="${escAttr(h.k)}" placeholder="Header 名称，如 X-Title" style="font-family:var(--font-mono);font-size:12px" oninput="updateProviderHeader(${idx}, ${hIdx}, 'k', this.value)">
+                <input type="text" class="form-input" value="${escAttr(h.v)}" placeholder="Header 值" style="font-family:var(--font-mono);font-size:12px" oninput="updateProviderHeader(${idx}, ${hIdx}, 'v', this.value)">
+                <button type="button" class="btn btn-outline btn-xs" onclick="removeProviderHeader(${idx}, ${hIdx})" title="删除">&times;</button>
+              </div>`).join('')}
+          </div>` : '<div class="form-hint">未设置自定义请求头。点击右侧「+ 添加请求头」可为网关/中转站附加任意 HTTP Header。</div>'}
         </div>
         ${(p.models || []).length ? `
         <div class="form-group" style="margin-top:10px;margin-bottom:0">
@@ -390,6 +453,61 @@ function renderProvidersList() {
   `;}).join('');
 }
 
+function headersRowsToDict(rows) {
+  const out = {};
+  for (const r of (rows || [])) {
+    const k = (r.k || '').trim();
+    const v = (r.v || '').trim();
+    if (k && v) out[k] = v;
+  }
+  return out;
+}
+
+function headersDictToText(obj) {
+  if (!obj || typeof obj !== 'object') return '';
+  return Object.entries(obj).map(([k, v]) => `${k}: ${v}`).join('\n');
+}
+
+function parseHeadersText(text) {
+  const raw = (text || '').trim();
+  if (!raw) return {};
+  if (raw.startsWith('{')) {
+    try { const parsed = JSON.parse(raw); if (parsed && typeof parsed === 'object') return parsed; } catch(e) {}
+  }
+  const out = {};
+  for (const line of raw.split(/\r?\n/)) {
+    const idx = line.indexOf(':');
+    if (idx <= 0) continue;
+    const k = line.slice(0, idx).trim();
+    const v = line.slice(idx + 1).trim();
+    if (k && v) out[k] = v;
+  }
+  return out;
+}
+
+function addProviderHeader(idx) {
+  const p = providersState[idx];
+  if (!p) return;
+  if (!Array.isArray(p._headerRows)) p._headerRows = Object.entries(p.custom_headers || {}).map(([k, v]) => ({ k, v }));
+  p._headerRows.push({ k: '', v: '' });
+  renderProvidersList();
+}
+
+function updateProviderHeader(idx, hIdx, field, value) {
+  const p = providersState[idx];
+  if (!p || !Array.isArray(p._headerRows) || !p._headerRows[hIdx]) return;
+  p._headerRows[hIdx][field] = value;
+  p.custom_headers = headersRowsToDict(p._headerRows);
+}
+
+function removeProviderHeader(idx, hIdx) {
+  const p = providersState[idx];
+  if (!p || !Array.isArray(p._headerRows)) return;
+  p._headerRows.splice(hIdx, 1);
+  p.custom_headers = headersRowsToDict(p._headerRows);
+  renderProvidersList();
+}
+
 function toggleProviderVisionModel(idx, modelName) {
   const p = providersState[idx];
   if (!p) return;
@@ -405,13 +523,17 @@ function addProviderCard() {
   providersState.push({
     id,
     name: '',
+    api_type: 'openai-chat',
     base_url: '',
     api_key: '',
+    custom_headers: {},
+    _headerRows: [],
     models: [],
     favorite_models: [],
     vision_models: [],
     enabled: true,
   });
+  expandedProviderIds.clear();
   expandedProviderIds.add(id);
   renderProvidersList();
 }
@@ -436,7 +558,13 @@ async function fetchProviderModels(idx, btn) {
     const resp = await fetch('/api/settings/models', {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({base_url: p.base_url, api_key: p.api_key, provider_id: p.id}),
+      body: JSON.stringify({
+        base_url: p.base_url,
+        api_key: p.api_key,
+        api_type: p.api_type || 'openai-chat',
+        custom_headers: headersRowsToDict(p._headerRows),
+        provider_id: p.id,
+      }),
     });
     const data = await resp.json();
     if (data.error) {
@@ -464,9 +592,15 @@ async function loadSettings() {
       for (const p of parts) val = val?.[p];
       if (val === undefined || val === null) return;
       if (el.type === 'checkbox') el.checked = Boolean(val);
+      else if (el.dataset.format === 'headers') el.value = headersDictToText(val);
       else el.value = val;
     });
-    providersState = Array.isArray(data.providers) ? data.providers : [];
+    providersState = (Array.isArray(data.providers) ? data.providers : []).map(p => ({
+      ...p,
+      api_type: p.api_type || 'openai-chat',
+      custom_headers: p.custom_headers || {},
+      _headerRows: Object.entries(p.custom_headers || {}).map(([k, v]) => ({ k, v })),
+    }));
     renderProvidersList();
   } catch(e) {}
 }
@@ -478,18 +612,24 @@ async function saveSettings() {
     const section = parts[0];
     if (!payload[section]) payload[section] = {};
     if (parts.length === 2) {
-      payload[section][parts[1]] = el.type === 'checkbox'
-        ? el.checked
-        : el.type === 'number' ? (parseInt(el.value)||0) : el.value;
+      if (el.type === 'checkbox') payload[section][parts[1]] = el.checked;
+      else if (el.type === 'number') payload[section][parts[1]] = parseInt(el.value) || 0;
+      else if (el.dataset.format === 'headers') payload[section][parts[1]] = parseHeadersText(el.value);
+      else payload[section][parts[1]] = el.value;
     }
   });
   payload.providers = providersState
     .filter(p => (p.name || p.base_url || '').trim())
-    .map(p => ({
-      ...p,
-      id: p.id || ('provider_' + Math.random().toString(36).slice(2, 8)),
-      name: (p.name || p.id || '未命名供应商').trim(),
-    }));
+    .map(p => {
+      const { _headerRows, ...rest } = p;
+      return {
+        ...rest,
+        id: p.id || ('provider_' + Math.random().toString(36).slice(2, 8)),
+        name: (p.name || p.id || '未命名供应商').trim(),
+        api_type: p.api_type || 'openai-chat',
+        custom_headers: headersRowsToDict(_headerRows),
+      };
+    });
   const resp = await fetch('/api/settings', {
     method: 'PUT',
     headers: {'Content-Type': 'application/json'},
@@ -531,11 +671,19 @@ async function fetchModels(section, btn) {
   btn.classList.add('loading');
   btn.disabled = true;
 
+  const apiTypeEl = document.querySelector(`[data-path="${section}.api_type"]`);
+  const headersEl = document.querySelector(`[data-path="${section}.custom_headers"]`);
   try {
     const resp = await fetch('/api/settings/models', {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({base_url: baseUrl, api_key: apiKey, section}),
+      body: JSON.stringify({
+        base_url: baseUrl,
+        api_key: apiKey,
+        api_type: apiTypeEl ? apiTypeEl.value : 'openai-chat',
+        custom_headers: headersEl ? parseHeadersText(headersEl.value) : {},
+        section,
+      }),
     });
     const data = await resp.json();
 

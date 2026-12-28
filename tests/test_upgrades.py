@@ -384,3 +384,187 @@ async def test_share_url_extract_manual_vision_and_subagent_50_rounds(tmp_path, 
         cur = await db.execute("SELECT status FROM tasks WHERE id = ?", (tid,))
         row = await cur.fetchone()
         assert row["status"] == "cancelled"
+
+
+@pytest.mark.asyncio
+async def test_llm_client_url_headers_and_protocols(tmp_path, monkeypatch):
+    import src.config as cfg_mod
+    from src.llm_client import (
+        normalize_base_url,
+        normalize_custom_headers,
+        normalize_api_type,
+        _convert_messages_to_responses_input,
+        _convert_messages_to_anthropic,
+    )
+    from src.routes.settings_router import SwitchAgentModelRequest, switch_agent_model, _models_url
+
+    # 1. Base URL 自动补全 /v1 与逃生舱 #
+    assert normalize_base_url("https://api.example.com") == "https://api.example.com/v1"
+    assert normalize_base_url("https://api.example.com/") == "https://api.example.com/v1"
+    assert normalize_base_url("https://api.example.com/v1/") == "https://api.example.com/v1"
+    assert normalize_base_url("https://api.example.com/v1/chat/completions") == "https://api.example.com/v1"
+    assert normalize_base_url("https://api.example.com/v1/responses", "openai-responses") == "https://api.example.com/v1"
+    assert normalize_base_url("https://api.anthropic.com/v1/messages", "anthropic") == "https://api.anthropic.com/v1"
+    assert normalize_base_url("https://proxy.example.com/custom#") == "https://proxy.example.com/custom"
+    assert _models_url("https://api.example.com") == "https://api.example.com/v1/models"
+
+    # 2. 自定义请求头解析
+    assert normalize_custom_headers({"X-Title": "Shiling", "Empty": ""}) == {"X-Title": "Shiling"}
+    assert normalize_custom_headers("X-A: 1\nX-B: hello:world") == {"X-A": "1", "X-B": "hello:world"}
+    assert normalize_custom_headers('{"X-Json": "ok"}') == {"X-Json": "ok"}
+    assert normalize_api_type("anthropic") == "anthropic"
+    assert normalize_api_type("openai-responses") == "openai-responses"
+
+    # 3. Responses / Anthropic 消息格式转换
+    sample_msgs = [
+        {"role": "system", "content": "You are helpful."},
+        {"role": "user", "content": "hi"},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "search", "arguments": '{"q":"a"}'}}],
+        },
+        {"role": "tool", "tool_call_id": "c1", "content": "result"},
+    ]
+    inst, inp = _convert_messages_to_responses_input(sample_msgs)
+    assert "You are helpful." in inst
+    assert any(it.get("type") == "function_call" and it.get("call_id") == "c1" for it in inp)
+    assert any(it.get("type") == "function_call_output" and it.get("call_id") == "c1" for it in inp)
+
+    sys_txt, anth_msgs = _convert_messages_to_anthropic(sample_msgs)
+    assert "You are helpful." in sys_txt
+    assert anth_msgs[1]["role"] == "assistant"
+    assert anth_msgs[1]["content"][0]["type"] == "tool_use"
+    assert anth_msgs[2]["role"] == "user"
+    assert anth_msgs[2]["content"][0]["type"] == "tool_result"
+
+    # 4. 切换供应商时同步 api_type 与 custom_headers
+    cfg_file = tmp_path / "config.local.json"
+    monkeypatch.setattr(cfg_mod, "CONFIG_FILE", cfg_file)
+    monkeypatch.setattr(cfg_mod, "_config", None)
+    cfg = cfg_mod.load_config()
+    cfg.providers = [{
+        "id": "claude-gw",
+        "name": "Claude",
+        "api_type": "anthropic",
+        "base_url": "https://api.anthropic.com",
+        "api_key": "sk-ant-test",
+        "custom_headers": {"X-App": "Shiling"},
+        "models": ["claude-sonnet-4-5"],
+        "vision_models": ["claude-sonnet-4-5"],
+        "enabled": True,
+    }]
+    cfg_mod.save_config(cfg)
+    cfg_mod.reload_config()
+
+    res = await switch_agent_model(SwitchAgentModelRequest(provider_id="claude-gw", model="claude-sonnet-4-5"))
+    assert res["api_type"] == "anthropic"
+    assert cfg_mod.get_config().agent_llm.api_type == "anthropic"
+    assert cfg_mod.get_config().agent_llm.custom_headers == {"X-App": "Shiling"}
+
+
+def test_smart_command_blacklist():
+    from src.agent.permissions import PermissionManager
+
+    pm = PermissionManager()
+    # 误杀用例必须全部放行
+    safe_cmds = [
+        'git log --format="%h %s" -n 5',
+        "ruff format src/",
+        "yt-dlp --list-formats https://example.com",
+        "python scripts/check_format.py",
+        "rm -rf /tmp/test_cache",
+        r"rd /s /q D:\project\dist",
+        r"del /q D:\project\temp.log",
+    ]
+    for cmd in safe_cmds:
+        assert pm._is_blacklisted(cmd, ["format", "rm -rf /"]) is False, f"不应误杀: {cmd}"
+
+    # 真正的高危命令必须全部拦截
+    dangerous_cmds = [
+        "rm -rf /",
+        "rm -fr /*",
+        "format C:",
+        "format.com D: /q",
+        "Format-Volume -DriveLetter C",
+        "Clear-Disk -Number 0 -RemoveData",
+        "diskpart",
+        "del /q /s C:\\",
+        "rmdir /s /q D:\\",
+        "Remove-Item -Recurse -Force C:\\",
+        r"reg delete HKLM\Software\Test",
+        r"reg delete HKEY_LOCAL_MACHINE\System",
+        "bcdedit /delete {current}",
+    ]
+    for cmd in dangerous_cmds:
+        assert pm._is_blacklisted(cmd, []) is True, f"应当拦截: {cmd}"
+
+
+@pytest.mark.asyncio
+async def test_context_window_and_breakdown(tmp_path, monkeypatch):
+    import src.config as cfg_mod
+    from src.routes.settings_router import UpdateContextWindowRequest, update_context_window
+    from src.agent.core import AgentCore
+
+    cfg_file = tmp_path / "config.local.json"
+    monkeypatch.setattr(cfg_mod, "CONFIG_FILE", cfg_file)
+    monkeypatch.setattr(cfg_mod, "_config", None)
+    cfg_mod.reload_config()
+
+    res = await update_context_window(UpdateContextWindowRequest(max_context_tokens=128000))
+    assert res["max_context_tokens"] == 128000
+    assert cfg_mod.get_config().agent_llm.max_context_tokens == 128000
+
+    agent = AgentCore()
+    ctx = agent.compute_context_breakdown([
+        {"role": "system", "content": "sys prompt"},
+        {"role": "user", "content": "你好，帮我总结一下"},
+    ])
+    assert ctx["max_tokens"] == 128000
+    assert ctx["used_tokens"] > 0
+    for key in ("system_prompt", "tools_subagents", "messages", "mcp", "skills"):
+        assert key in ctx["breakdown"]
+
+
+@pytest.mark.asyncio
+async def test_tags_parsing_and_fuzzy_knowledge_search(tmp_path, monkeypatch):
+    import src.database as db_mod
+    from src.summary import parse_tags
+    from src.knowledge.db import KnowledgeDB
+
+    # 1. 中文逗号、顿号、分号、# 号、换行都能正确拆开
+    assert parse_tags("拖延症，启动焦虑，微小行动，飞轮效应，习惯养成") == [
+        "拖延症", "启动焦虑", "微小行动", "飞轮效应", "习惯养成"
+    ]
+    assert parse_tags("#效率、#时间管理；复盘\n1. 习惯养成") == [
+        "效率", "时间管理", "复盘", "习惯养成"
+    ]
+
+    # 2. 知识库入库自动归一化标签 + 多词模糊搜索
+    test_db = tmp_path / "kb_search.db"
+    monkeypatch.setattr(db_mod, "DB_PATH", test_db)
+    await db_mod.init_db()
+
+    kb = KnowledgeDB()
+    await kb.create_item(
+        source="bilibili",
+        source_id="bv_test_1",
+        title="为什么有人从不拖延？全靠“飞轮效应”",
+        author="效率研究所",
+        summary_md="拖延源于启动焦虑，用微小行动启动飞轮。",
+        tags="拖延症，启动焦虑，微小行动，飞轮效应，习惯养成",
+    )
+    items, _ = await kb.list_items()
+    assert items[0]["tags"] == "拖延症,启动焦虑,微小行动,飞轮效应,习惯养成"
+
+    # 空格多词非连续匹配
+    r1 = await kb.search_fts("拖延 飞轮")
+    assert len(r1) == 1 and r1[0]["source_id"] == "bv_test_1"
+    # 按作者搜索
+    r2 = await kb.search_fts("效率研究所")
+    assert len(r2) == 1
+    # 来源筛选生效
+    r3 = await kb.search_fts("飞轮", source="douyin")
+    assert len(r3) == 0
+    r4 = await kb.search_fts("飞轮", source="bilibili")
+    assert len(r4) == 1

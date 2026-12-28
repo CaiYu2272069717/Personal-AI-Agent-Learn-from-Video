@@ -54,6 +54,7 @@ document.addEventListener('DOMContentLoaded', () => {
     loadConversations();
     loadFullAccessState();
     loadModelSwitcherState();
+    loadContextUsage();
     // 工作空间弹窗中的 full-access 开关也绑定同步
     const wsToggle = $('workspace-full-access');
     if (wsToggle) {
@@ -61,12 +62,17 @@ document.addEventListener('DOMContentLoaded', () => {
             setAgentFullAccess(this.checked);
         });
     }
-    // 点击外部关闭模型切换浮层
+    // 点击外部关闭模型切换浮层与上下文浮层
     document.addEventListener('click', (e) => {
         const wrap = $('model-switcher');
         const pop = $('model-switcher-popover');
         if (wrap && pop && pop.style.display !== 'none' && !wrap.contains(e.target)) {
             pop.style.display = 'none';
+        }
+        const ctxWrap = $('context-widget');
+        const ctxPop = $('context-popover');
+        if (ctxWrap && ctxPop && ctxPop.style.display !== 'none' && !ctxWrap.contains(e.target)) {
+            ctxPop.style.display = 'none';
         }
     });
 });
@@ -474,6 +480,10 @@ async function startAgentRun(message, userMsgEl) {
                             renderAgentTodos(msgEl, data.todos || []);
                             break;
 
+                        case 'usage':
+                            updateTelemetryFromEvent(data);
+                            break;
+
                         case 'confirm_needed':
                             showConfirmDialog(data);
                             appendProcessEvent(processList, 'confirm_needed', data);
@@ -486,6 +496,7 @@ async function startAgentRun(message, userMsgEl) {
                             }
                             finishStream(contentText, msgEl);
                             loadConversations();
+                            loadContextUsage();
                             return;
 
                         case 'error':
@@ -1043,6 +1054,7 @@ async function loadConversation(id, opts = {}) {
     } catch(e) { /* no active run */ }
 
     loadConversations();
+    loadContextUsage();
     if (opts.closeHistory) toggleHistory();
 }
 
@@ -1128,7 +1140,9 @@ async function newConversation() {
     messages = [];
     const container = $('chat-messages');
     container.innerHTML = welcomeHtmlCache || '';
+    resetTelemetryStats();
     loadConversations();
+    loadContextUsage();
 }
 
 function deleteConversation(id, btn) {
@@ -1650,5 +1664,164 @@ async function quickIngestDetectedUrl() {
     } finally {
         if (btn) { btn.disabled = false; btn.textContent = '直接总结入库'; }
     }
+}
+
+/* ====== Context Window & Token Telemetry (WorkBuddy + DSH) ====== */
+const CTX_PRESETS = [
+    { tokens: 32000, label: '32K', desc: '精简' },
+    { tokens: 64000, label: '64K', desc: '适中' },
+    { tokens: 128000, label: '128K', desc: '标准' },
+    { tokens: 200000, label: '200K', desc: '长程' },
+    { tokens: 400000, label: '400K', desc: '超长' },
+    { tokens: 600000, label: '600K', desc: '极长' },
+];
+let lastContextData = null;
+
+function formatTokenCount(n) {
+    const num = Number(n || 0);
+    if (num >= 1000000) return (num / 1000000).toFixed(2) + 'M';
+    if (num >= 1000) return (num / 1000).toFixed(1) + 'K';
+    return String(Math.round(num));
+}
+
+function nearestPresetIndex(tokens) {
+    const val = Number(tokens || 64000);
+    let bestIdx = 1;
+    let bestDiff = Infinity;
+    CTX_PRESETS.forEach((p, idx) => {
+        const d = Math.abs(p.tokens - val);
+        if (d < bestDiff) { bestDiff = d; bestIdx = idx; }
+    });
+    return bestIdx;
+}
+
+function resetTelemetryStats() {
+    const turnsEl = $('telemetry-turns-text');
+    const tpsEl = $('telemetry-tps-text');
+    const tokEl = $('telemetry-tok-text');
+    const cacheEl = $('telemetry-cache-text');
+    if (turnsEl) turnsEl.textContent = '0 轮 0 步';
+    if (tpsEl) tpsEl.textContent = '-- tok/s';
+    if (tokEl) tokEl.textContent = '0 tok';
+    if (cacheEl) cacheEl.textContent = '缓存命中 0%';
+}
+
+function updateTelemetryFromEvent(ev) {
+    if (!ev) return;
+    const turnsEl = $('telemetry-turns-text');
+    const tpsEl = $('telemetry-tps-text');
+    const tokEl = $('telemetry-tok-text');
+    const cacheEl = $('telemetry-cache-text');
+    if (turnsEl) turnsEl.textContent = `${ev.turns || 0} 轮 ${ev.steps || 0} 步`;
+    if (tpsEl) tpsEl.textContent = ev.tok_per_sec > 0 ? `${Math.round(ev.tok_per_sec)} tok/s` : '-- tok/s';
+    if (tokEl) tokEl.textContent = `${formatTokenCount(ev.total_tokens || 0)} tok`;
+    if (cacheEl) cacheEl.textContent = `缓存命中 ${Math.round(ev.cache_hit_rate || 0)}%`;
+    if (ev.context) renderContextUsage(ev.context);
+}
+
+function renderContextUsage(ctx) {
+    if (!ctx) return;
+    lastContextData = ctx;
+    const pct = Math.max(0, Math.min(100, Number(ctx.percent || 0)));
+    const used = Number(ctx.used_tokens || 0);
+    const maxTok = Number(ctx.max_tokens || 64000);
+
+    // 环形进度条（周长 2 * pi * 7.5 = 47.12）
+    const ring = $('ctx-ring-fg');
+    if (ring) {
+        const circ = 47.12;
+        ring.style.strokeDashoffset = String(circ * (1 - pct / 100));
+        ring.style.stroke = pct >= 85 ? '#ef4444' : (pct >= 65 ? '#f59e0b' : 'var(--accent, #df4f2e)');
+    }
+    const pctBadge = $('telemetry-ctx-pct');
+    if (pctBadge) pctBadge.textContent = `${Math.round(pct)}%`;
+
+    const popPct = $('ctx-pop-pct');
+    const popUsed = $('ctx-pop-used');
+    if (popPct) popPct.textContent = `${pct.toFixed(1)}%`;
+    if (popUsed) popUsed.textContent = `已使用 ${formatTokenCount(used)} / ${formatTokenCount(maxTok)}`;
+
+    const b = ctx.breakdown || {};
+    const map = [
+        ['system_prompt', 'sys'],
+        ['tools_subagents', 'tools'],
+        ['messages', 'msgs'],
+        ['mcp', 'mcp'],
+        ['skills', 'skills'],
+    ];
+    map.forEach(([key, suffix]) => {
+        const item = b[key] || { tokens: 0, percent: 0 };
+        const pVal = Math.max(0, Math.min(100, Number(item.percent || 0)));
+        const seg = $('ctx-seg-' + suffix);
+        const valEl = $('ctx-val-' + suffix);
+        if (seg) seg.style.width = `${pVal}%`;
+        if (valEl) valEl.textContent = `${pVal}%`;
+    });
+
+    const idx = nearestPresetIndex(maxTok);
+    const slider = $('ctx-window-slider');
+    const label = $('ctx-slider-label');
+    if (slider) slider.value = String(idx);
+    if (label) {
+        const p = CTX_PRESETS[idx];
+        label.textContent = `${p.label} 上下文 · ${p.desc}`;
+    }
+    if (ctx.turns !== undefined) {
+        const turnsEl = $('telemetry-turns-text');
+        if (turnsEl && turnsEl.textContent.startsWith('0 轮')) {
+            turnsEl.textContent = `${ctx.turns} 轮 0 步`;
+        }
+    }
+}
+
+async function loadContextUsage() {
+    try {
+        const resp = await fetch(`/api/agent/context-usage?conversation_id=${conversationId || 0}`);
+        if (!resp.ok) return;
+        const data = await resp.json();
+        renderContextUsage(data);
+    } catch (e) { /* ignore */ }
+}
+
+function toggleContextPopover(e) {
+    if (e) e.stopPropagation();
+    const pop = $('context-popover');
+    if (!pop) return;
+    const isOpen = pop.style.display === 'block';
+    pop.style.display = isOpen ? 'none' : 'block';
+    if (!isOpen) loadContextUsage();
+}
+
+function closeContextPopover() {
+    const pop = $('context-popover');
+    if (pop) pop.style.display = 'none';
+}
+
+function onContextSliderInput(val) {
+    const idx = Math.max(0, Math.min(CTX_PRESETS.length - 1, parseInt(val, 10) || 0));
+    const preset = CTX_PRESETS[idx];
+    const label = $('ctx-slider-label');
+    if (label) label.textContent = `${preset.label} 上下文 · ${preset.desc}`;
+    if (lastContextData) {
+        const used = Number(lastContextData.used_tokens || 0);
+        const pct = Math.min(100, (used / preset.tokens) * 100);
+        const popPct = $('ctx-pop-pct');
+        const popUsed = $('ctx-pop-used');
+        if (popPct) popPct.textContent = `${pct.toFixed(1)}%`;
+        if (popUsed) popUsed.textContent = `已使用 ${formatTokenCount(used)} / ${formatTokenCount(preset.tokens)}`;
+    }
+}
+
+async function onContextSliderCommit(val) {
+    const idx = Math.max(0, Math.min(CTX_PRESETS.length - 1, parseInt(val, 10) || 0));
+    const preset = CTX_PRESETS[idx];
+    try {
+        const resp = await fetch('/api/settings/context-window', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ max_context_tokens: preset.tokens }),
+        });
+        if (resp.ok) await loadContextUsage();
+    } catch (e) { console.error('更新上下文上限失败:', e); }
 }
 

@@ -10,7 +10,7 @@ from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pathlib import Path
 
-from .config import BASE_DIR
+from .config import BASE_DIR, BUNDLE_DIR
 
 logger = logging.getLogger(__name__)
 
@@ -70,15 +70,17 @@ async def lifespan(app: FastAPI):
 def create_app() -> FastAPI:
     """创建并配置 FastAPI 应用"""
     app = FastAPI(
-        title="Learn From Video",
-        description="短视频学习总结系统",
-        version="0.3.0",
+        title="拾零 · Shiling",
+        description="拾零 — 本地优先的个人 AI 助手与视频知识库",
+        version="0.4.0",
         lifespan=lifespan,
     )
 
-    # 静态文件
-    static_dir = BASE_DIR / "static"
-    static_dir.mkdir(exist_ok=True)
+    # 静态文件（打包态优先读取内置资源目录）
+    static_dir = BUNDLE_DIR / "static"
+    if not static_dir.exists():
+        static_dir = BASE_DIR / "static"
+        static_dir.mkdir(exist_ok=True)
     app.mount("/static", StaticFiles(directory=str(static_dir)), name="static")
 
     # 注册路由

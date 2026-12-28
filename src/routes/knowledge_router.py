@@ -11,11 +11,11 @@ router = APIRouter(prefix="/knowledge", tags=["knowledge"])
 
 @router.get("/items")
 async def list_items(page: int = 1, size: int = 20, q: str = "", source: str = ""):
-    """知识库条目列表（支持搜索）"""
+    """知识库条目列表（支持多词模糊搜索与来源筛选）"""
     kb = KnowledgeDB()
 
     if q:
-        items = await kb.search_fts(q, limit=size)
+        items = await kb.search_fts(q, limit=size, source=source or None)
         return {"items": items, "total": len(items), "page": 1}
 
     items, total = await kb.list_items(page=page, size=size, source=source or None)

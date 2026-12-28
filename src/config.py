@@ -5,12 +5,22 @@
 
 import json
 import os
+import sys
 from pathlib import Path
 from dataclasses import dataclass, field, asdict
 from typing import Optional
 
-# 项目根目录
-BASE_DIR = Path(__file__).resolve().parent.parent
+# 区分 PyInstaller 打包态与源码开发态：
+# - BUNDLE_DIR：只读内置资源目录（templates / static / 默认 prompts & skills）
+# - BASE_DIR：用户可写根目录（config.local.json / data / library / workspace 等，打包后位于 exe 同级目录）
+IS_FROZEN = bool(getattr(sys, "frozen", False))
+if IS_FROZEN:
+    BASE_DIR = Path(sys.executable).resolve().parent
+    BUNDLE_DIR = Path(getattr(sys, "_MEIPASS", BASE_DIR)).resolve()
+else:
+    BASE_DIR = Path(__file__).resolve().parent.parent
+    BUNDLE_DIR = BASE_DIR
+
 DATA_DIR = BASE_DIR / "data"
 WORKDIR = BASE_DIR / "workdir"
 LIBRARY_DIR = BASE_DIR / "library"
@@ -34,8 +44,10 @@ class ProviderConfig:
     """可复用的 LLM 供应商配置（参考 ZCode 多供应商切换台）"""
     id: str = ""
     name: str = ""
+    api_type: str = "openai-chat"  # openai-chat / openai-responses / anthropic
     base_url: str = ""
     api_key: str = ""
+    custom_headers: dict = field(default_factory=dict)
     models: list = field(default_factory=list)
     favorite_models: list = field(default_factory=list)
     vision_models: list = field(default_factory=list)
@@ -59,8 +71,10 @@ class SubagentConfig:
 @dataclass
 class LLMConfig:
     """LLM 总结配置"""
+    api_type: str = "openai-chat"  # openai-chat / openai-responses / anthropic
     base_url: str = "https://api.siliconflow.cn/v1"
     api_key: str = ""
+    custom_headers: dict = field(default_factory=dict)
     model: str = "deepseek-ai/DeepSeek-V3"
     provider_id: str = ""
     temperature: float = 0.3
@@ -70,12 +84,15 @@ class LLMConfig:
 @dataclass
 class AgentLLMConfig:
     """Agent LLM 配置（独立于总结 LLM）"""
+    api_type: str = "openai-chat"  # openai-chat / openai-responses / anthropic
     base_url: str = "https://api.siliconflow.cn/v1"
     api_key: str = ""
+    custom_headers: dict = field(default_factory=dict)
     model: str = "deepseek-ai/DeepSeek-V3"
     provider_id: str = ""
     temperature: float = 0.7
     max_tokens: int = 8192
+    max_context_tokens: int = 64000
     supports_vision: bool = False
     supports_function_calling: bool = True
     max_tool_rounds: int = 100
@@ -126,10 +143,17 @@ class AgentPermissionConfig:
     working_dir: str = ""  # Agent 工作目录（空=默认 workspace/）；相对路径以其为基准解析
     trusted_dirs: list = field(default_factory=list)
     command_blacklist: list = field(default_factory=lambda: [
-        "rm -rf /", "rm -rf /*",
-        "format", "diskpart",
-        "del /s /q C:\\", "rd /s /q C:\\",
+        "rm -rf /",
+        "format <drive>:",
+        "Format-Volume",
+        "Clear-Disk",
+        "diskpart",
+        "del /s /q <drive>:\\",
+        "rd /s /q <drive>:\\",
+        "Remove-Item -Recurse <drive>:\\",
         "reg delete HKLM",
+        "bcdedit",
+        "mkfs",
     ])
     command_timeout: int = 60  # 秒，超时转后台
 
@@ -225,11 +249,14 @@ def _normalize_providers(raw_providers: list) -> list:
         pid = str(item.get("id", "")).strip()
         if not pid:
             continue
+        from .llm_client import normalize_api_type, normalize_custom_headers
         cfg = ProviderConfig(
             id=pid,
             name=str(item.get("name") or pid).strip(),
+            api_type=normalize_api_type(item.get("api_type")),
             base_url=str(item.get("base_url") or "").strip(),
             api_key=str(item.get("api_key") or "").strip(),
+            custom_headers=normalize_custom_headers(item.get("custom_headers")),
             models=list(item.get("models") or []),
             favorite_models=list(item.get("favorite_models") or []),
             vision_models=[str(m).strip() for m in (item.get("vision_models") or []) if str(m).strip()],

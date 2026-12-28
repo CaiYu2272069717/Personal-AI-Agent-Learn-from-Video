@@ -8,6 +8,7 @@ from dataclasses import asdict
 from urllib.parse import urlsplit, urlunsplit
 
 from ..config import get_config, save_config, reload_config, AppConfig, _normalize_providers
+from ..llm_client import normalize_api_type, normalize_base_url, normalize_custom_headers
 
 router = APIRouter(prefix="/settings", tags=["settings"])
 
@@ -15,6 +16,8 @@ router = APIRouter(prefix="/settings", tags=["settings"])
 class FetchModelsRequest(BaseModel):
     base_url: str
     api_key: str
+    api_type: str | None = None
+    custom_headers: dict | str | None = None
     section: str | None = None
     provider_id: str | None = None
 
@@ -24,26 +27,22 @@ class SwitchAgentModelRequest(BaseModel):
     model: str
 
 
+class UpdateContextWindowRequest(BaseModel):
+    max_context_tokens: int
+
+
 def _mask_secret(val: str) -> str:
     if not val:
         return ""
     return val[:4] + "****" + val[-4:] if len(val) > 8 else "****"
 
 
-def _models_url(base_url: str) -> str:
-    """把 OpenAI 兼容接口地址归一化为模型列表地址。"""
-    parts = urlsplit(base_url.strip())
-    path = parts.path.rstrip('/')
-
-    # ASR 配置保存的是具体的转写端点，而不是 API 根地址。
-    for endpoint in ('/audio/transcriptions', '/chat/completions', '/embeddings'):
-        if path.endswith(endpoint):
-            path = path[:-len(endpoint)]
-            break
-
-    if not path.endswith('/models'):
-        path += '/models'
-    return urlunsplit((parts.scheme, parts.netloc, path, '', ''))
+def _models_url(base_url: str, api_type: str = "openai-chat") -> str:
+    """把接口地址归一化并自动补全 /v1 后生成模型列表地址。"""
+    norm = normalize_base_url(base_url, api_type)
+    if not norm:
+        return ""
+    return norm.rstrip('/') + '/models'
 
 
 def _configured_connection(section: str | None, provider_id: str | None = None) -> tuple[str, str]:
@@ -65,11 +64,12 @@ def _configured_connection(section: str | None, provider_id: str | None = None) 
 
 @router.post("/models")
 async def fetch_models(req: FetchModelsRequest):
-    """从 OpenAI 兼容 API 获取可用模型列表（附带延迟毫秒数）"""
+    """从 OpenAI / Responses / Anthropic 兼容 API 获取可用模型列表（自动补全 /v1，支持自定义请求头）"""
     api_key = req.api_key
+    protocol = normalize_api_type(req.api_type)
     if '****' in api_key:
         configured_url, api_key = _configured_connection(req.section, req.provider_id)
-        if req.base_url.rstrip('/') != configured_url.rstrip('/'):
+        if normalize_base_url(req.base_url, protocol) != normalize_base_url(configured_url, protocol):
             return {
                 "models": [],
                 "error": "Base URL 已修改，请重新填写对应的 API Key",
@@ -77,18 +77,33 @@ async def fetch_models(req: FetchModelsRequest):
     if not api_key:
         return {"models": [], "error": "请先配置 API Key"}
 
-    url = _models_url(req.base_url)
+    url = _models_url(req.base_url, protocol)
+    extra_headers = normalize_custom_headers(req.custom_headers)
+    if protocol == "anthropic":
+        headers = {
+            "x-api-key": api_key,
+            "anthropic-version": "2023-06-01",
+            **extra_headers,
+        }
+    else:
+        headers = {
+            "Authorization": f"Bearer {api_key}",
+            **extra_headers,
+        }
+
     t0 = time.perf_counter()
     try:
         async with httpx.AsyncClient(timeout=10) as client:
-            resp = await client.get(url, headers={
-                'Authorization': f'Bearer {api_key}',
-            })
+            resp = await client.get(url, headers=headers)
+            # 部分 Anthropic 中转站使用 Bearer 鉴权获取模型列表，自动回退尝试一次
+            if resp.status_code in (401, 403) and protocol == "anthropic":
+                resp = await client.get(url, headers={"Authorization": f"Bearer {api_key}", **extra_headers})
             resp.raise_for_status()
             data = resp.json()
-            models = [m['id'] for m in data.get('data', [])]
+            raw_list = data.get('data', []) if isinstance(data, dict) else (data if isinstance(data, list) else [])
+            models = [m['id'] for m in raw_list if isinstance(m, dict) and m.get('id')]
             models.sort()
-            result = {"models": models}
+            result = {"models": models, "resolved_url": normalize_base_url(req.base_url, protocol)}
             if req.provider_id:
                 result["latency_ms"] = int((time.perf_counter() - t0) * 1000)
             return result
@@ -118,10 +133,12 @@ async def switch_agent_model(req: SwitchAgentModelRequest):
         if matched is None:
             raise HTTPException(status_code=404, detail=f"未找到供应商: {req.provider_id}")
         config.agent_llm.provider_id = matched["id"]
+        config.agent_llm.api_type = normalize_api_type(matched.get("api_type"))
         if matched.get("base_url"):
             config.agent_llm.base_url = matched["base_url"]
         if matched.get("api_key"):
             config.agent_llm.api_key = matched["api_key"]
+        config.agent_llm.custom_headers = normalize_custom_headers(matched.get("custom_headers"))
         provider_name = matched.get("name") or matched["id"]
         vision_list = matched.get("vision_models") or []
         config.agent_llm.supports_vision = model_name in vision_list
@@ -135,9 +152,21 @@ async def switch_agent_model(req: SwitchAgentModelRequest):
         "status": "ok",
         "provider_id": config.agent_llm.provider_id,
         "provider_name": provider_name,
+        "api_type": config.agent_llm.api_type,
         "model": config.agent_llm.model,
         "supports_vision": config.agent_llm.supports_vision,
     }
+
+
+@router.post("/context-window")
+async def update_context_window(req: UpdateContextWindowRequest):
+    """快捷调整 Agent 会话最大上下文长度（tokens）。"""
+    val = max(16000, min(int(req.max_context_tokens or 64000), 1000000))
+    config = get_config()
+    config.agent_llm.max_context_tokens = val
+    save_config(config)
+    reload_config()
+    return {"status": "ok", "max_context_tokens": val}
 
 
 class UpdateWorkingDirRequest(BaseModel):
@@ -314,6 +343,12 @@ async def update_settings(payload: dict):
                     # 跳过掩码值
                     if ("key" in k.lower() or k == "cookie") and "****" in str(v):
                         continue
+                    if k == "custom_headers":
+                        v = normalize_custom_headers(v)
+                    elif k == "api_type":
+                        v = normalize_api_type(v)
+                    elif k == "max_context_tokens":
+                        v = max(16000, min(int(v or 64000), 1000000))
                     current[section][k] = v
         elif section in current:
             current[section] = values

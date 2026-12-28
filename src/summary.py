@@ -4,12 +4,12 @@
 """
 
 import asyncio
+import re
 from pathlib import Path
 from typing import Optional, List
 
-from openai import AsyncOpenAI
-
 from .config import get_config, PROMPTS_DIR
+from .llm_client import complete_llm_chat, normalize_api_type, normalize_base_url, normalize_custom_headers
 
 
 DEFAULT_TEMPLATE = "knowledge"  # 默认模板
@@ -17,9 +17,34 @@ DEFAULT_TEMPLATE = "knowledge"  # 默认模板
 # 大约 token 长度估算（中文约 1.5 字/token）
 MAX_CHUNK_CHARS = 6000  # 单次总结最大字符
 
+_TAG_SPLIT_RE = re.compile(r"[,，、;；|\n\r]+")
+_TAG_PREFIX_RE = re.compile(r"^(?:\d+[.、)\s]+|[-•*#\s]+)")
+
+
+def parse_tags(raw: str | List[str] | None, max_tags: int = 8) -> List[str]:
+    """清洗并拆分模型生成的标签，兼容中英文逗号、顿号、分号、竖线、换行与前导 #。"""
+    if not raw:
+        return []
+    items = raw if isinstance(raw, list) else [str(raw)]
+    result: List[str] = []
+    seen: set[str] = set()
+    for chunk in items:
+        for part in _TAG_SPLIT_RE.split(str(chunk or "")):
+            cleaned = _TAG_PREFIX_RE.sub("", part.strip()).strip(" \t'\"`“”‘’#[]【】")
+            if not cleaned:
+                continue
+            key = cleaned.lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            result.append(cleaned)
+            if len(result) >= max_tags:
+                return result
+    return result
+
 
 class SummaryClient:
-    """LLM 总结客户端"""
+    """LLM 总结客户端（支持 OpenAI Chat / Responses / Anthropic 协议与自定义请求头）"""
 
     def __init__(
         self,
@@ -27,20 +52,22 @@ class SummaryClient:
         api_key: Optional[str] = None,
         model: Optional[str] = None,
         temperature: Optional[float] = None,
+        api_type: Optional[str] = None,
+        custom_headers: Optional[dict] = None,
     ):
         config = get_config().llm
-        self.base_url = base_url or config.base_url
+        self.api_type = normalize_api_type(api_type or getattr(config, "api_type", "openai-chat"))
+        self.base_url = normalize_base_url(base_url or config.base_url, self.api_type)
         self.api_key = api_key or config.api_key
         self.model = model or config.model
         self.temperature = temperature if temperature is not None else config.temperature
+        self.custom_headers = normalize_custom_headers(
+            custom_headers if custom_headers is not None else getattr(config, "custom_headers", {})
+        )
+        self.max_tokens = getattr(config, "max_tokens", 4096) or 4096
 
         if not self.api_key:
             raise ValueError("LLM API Key 未配置")
-
-        self.client = AsyncOpenAI(
-            base_url=self.base_url,
-            api_key=self.api_key,
-        )
 
     def _load_template(self, template_name: str) -> str:
         """加载 Prompt 模板"""
@@ -125,6 +152,19 @@ class SummaryClient:
         else:
             return await self._map_reduce_summarize(system_prompt, transcript, title)
 
+    async def _call_llm(self, messages: List[dict], temperature: Optional[float] = None, max_tokens: Optional[int] = None) -> str:
+        res = await complete_llm_chat(
+            base_url=self.base_url,
+            api_key=self.api_key,
+            model=self.model,
+            messages=messages,
+            api_type=self.api_type,
+            custom_headers=self.custom_headers,
+            temperature=self.temperature if temperature is None else temperature,
+            max_tokens=max_tokens or self.max_tokens,
+        )
+        return res.get("content") or ""
+
     async def _single_summarize(
         self,
         system_prompt: str,
@@ -133,16 +173,10 @@ class SummaryClient:
     ) -> str:
         """单次总结"""
         user_content = f"标题：{title}\n\n转录内容：\n{text}" if title else text
-
-        response = await self.client.chat.completions.create(
-            model=self.model,
-            temperature=self.temperature,
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_content},
-            ],
-        )
-        return response.choices[0].message.content or ""
+        return await self._call_llm([
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_content},
+        ])
 
     async def _map_reduce_summarize(
         self,
@@ -151,52 +185,37 @@ class SummaryClient:
         title: str,
     ) -> str:
         """Map-Reduce：分块总结后合并"""
-        # Map: 分块摘要
         chunks = self._split_text(text, MAX_CHUNK_CHARS)
         chunk_summaries = []
 
         for i, chunk in enumerate(chunks):
             prompt = f"这是第 {i+1}/{len(chunks)} 部分。请提取核心要点（简要列表形式）：\n\n{chunk}"
-            response = await self.client.chat.completions.create(
-                model=self.model,
-                temperature=self.temperature,
-                messages=[
-                    {"role": "system", "content": "你是内容摘要助手，请提炼要点。"},
-                    {"role": "user", "content": prompt},
-                ],
-            )
-            chunk_summaries.append(response.choices[0].message.content or "")
+            chunk_summaries.append(await self._call_llm([
+                {"role": "system", "content": "你是内容摘要助手，请提炼要点。"},
+                {"role": "user", "content": prompt},
+            ]))
 
-        # Reduce: 合并为最终总结
         merged = "\n\n".join([
             f"### 第 {i+1} 部分要点\n{s}"
             for i, s in enumerate(chunk_summaries)
         ])
-
         user_content = f"标题：{title}\n\n以下是分段要点汇总，请整合为完整的结构化笔记：\n\n{merged}"
-
-        response = await self.client.chat.completions.create(
-            model=self.model,
-            temperature=self.temperature,
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_content},
-            ],
-        )
-        return response.choices[0].message.content or ""
+        return await self._call_llm([
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_content},
+        ])
 
     async def generate_tags(self, summary: str) -> List[str]:
-        """自动生成分类标签"""
-        response = await self.client.chat.completions.create(
-            model=self.model,
-            temperature=0.2,
-            messages=[
-                {"role": "system", "content": "根据内容生成 3-5 个分类标签，仅返回逗号分隔的标签，不要其他文字。"},
+        """自动生成分类标签（兼容中英文逗号/顿号/分号/换行）"""
+        tags_text = await self._call_llm(
+            [
+                {"role": "system", "content": "根据内容生成 3-5 个简短分类标签，仅返回英文逗号分隔的标签（如：效率,时间管理,习惯养成），不要编号、不要 # 号、不要其他文字。"},
                 {"role": "user", "content": summary[:2000]},
             ],
+            temperature=0.2,
+            max_tokens=200,
         )
-        tags_text = response.choices[0].message.content or ""
-        return [t.strip() for t in tags_text.split(',') if t.strip()]
+        return parse_tags(tags_text)
 
     @staticmethod
     def _split_text(text: str, max_chars: int) -> List[str]:

@@ -91,12 +91,90 @@ class PermissionManager:
         # 越界：需要确认
         return False, f"文件操作越界项目目录: {file_path}\n是否允许访问此路径？"
 
+    # 精准高危命令正则（避免子串匹配误杀 git log --format / ruff format / rm -rf /tmp/foo 等）
+    _SMART_BLACKLIST_RULES = (
+        # Linux / Git Bash 递归强删根目录（/ 或 /*），放行 /tmp/foo 等子路径
+        re.compile(
+            r"(?:^|[;&|]\s*)(?:sudo\s+)?rm\s+(?:(?:-[a-zA-Z]*r[a-zA-Z]*f[a-zA-Z]*|-[a-zA-Z]*f[a-zA-Z]*r[a-zA-Z]*|(?:--recursive|--force|-r|-f)\s+)+)\s*/(?:\*)?(?:\s|$|[;&|])",
+            re.IGNORECASE,
+        ),
+        # Windows 磁盘格式化（format C: / format.com D: / PowerShell Format-Volume / Clear-Disk）
+        re.compile(r"(?:^|[;&|]\s*)format(?:\.com)?\s+[a-z]:", re.IGNORECASE),
+        re.compile(r"\b(?:format-volume|clear-disk)\b", re.IGNORECASE),
+        # Windows 分区工具与启动项破坏
+        re.compile(r"(?:^|[;&|]\s*)diskpart(?:\.exe)?(?:\s|$|[;&|])", re.IGNORECASE),
+        re.compile(r"(?:^|[;&|]\s*)bcdedit(?:\.exe)?\s+/(?:delete|deletevalue|set)\b", re.IGNORECASE),
+        # Windows cmd 递归删除任意盘符根目录（参数顺序不限，放行子目录如 D:\proj\dist）
+        re.compile(
+            r"(?:^|[;&|]\s*)(?:del|erase)\s+(?:/[a-z]\s+)*[a-z]:\\(?:\*\.\*|\*)?(?:\s|$|[;&|\"'])",
+            re.IGNORECASE,
+        ),
+        re.compile(
+            r"(?:^|[;&|]\s*)(?:rd|rmdir)\s+(?:/[a-z]\s+)*[a-z]:\\(?:\s|$|[;&|\"'])",
+            re.IGNORECASE,
+        ),
+        # PowerShell Remove-Item / ri / rm 带 -Recurse 删除盘符根目录
+        re.compile(
+            r"(?:^|[;&|]\s*)(?:remove-item|ri|rm)\b[^\n;|&]*-(?:recurse|r)\b[^\n;|&]*\b[a-z]:\\(?:\*)?(?:\s|$|[;&|\"'])",
+            re.IGNORECASE,
+        ),
+        # 删除 Windows 系统级注册表分支（支持 HKLM 与 HKEY_LOCAL_MACHINE）
+        re.compile(
+            r"(?:^|[;&|]\s*)reg(?:\.exe)?\s+delete\s+[\"\']?(?:hklm|hkey_local_machine)(?:\\|\s|$)",
+            re.IGNORECASE,
+        ),
+        # Linux / WSL 格式化文件系统
+        re.compile(r"(?:^|[;&|]\s*)(?:sudo\s+)?mkfs(?:\.[a-z0-9]+)?\s+", re.IGNORECASE),
+    )
+
+    # 旧版粗糙配置条目：由上方精准正则接管，避免再按纯子串误杀
+    _LEGACY_SMART_HANDLED = {
+        "rm -rf /",
+        "rm -rf /*",
+        "format",
+        "format <drive>:",
+        "format-volume",
+        "clear-disk",
+        "diskpart",
+        "del /s /q c:\\",
+        "rd /s /q c:\\",
+        "del /s /q <drive>:\\",
+        "rd /s /q <drive>:\\",
+        "remove-item -recurse <drive>:\\",
+        "reg delete hklm",
+        "bcdedit",
+        "mkfs",
+    }
+
     def _is_blacklisted(self, command: str, blacklist: list) -> bool:
-        """检查命令是否在黑名单中"""
-        cmd_lower = command.lower().strip()
-        for pattern in blacklist:
-            if pattern.lower() in cmd_lower:
+        """检查命令是否命中永久黑名单（精准正则 + 兼容用户自定义规则）。"""
+        cmd = (command or "").strip()
+        if not cmd:
+            return False
+
+        # 1. 内置精准高危正则
+        for rule in self._SMART_BLACKLIST_RULES:
+            if rule.search(cmd):
                 return True
+
+        # 2. 用户自定义黑名单条目（支持 re:<pattern> 或普通短语词边界匹配）
+        cmd_lower = cmd.lower()
+        for raw_pattern in blacklist or []:
+            pattern = str(raw_pattern or "").strip()
+            if not pattern:
+                continue
+            p_lower = pattern.lower()
+            if p_lower in self._LEGACY_SMART_HANDLED:
+                continue
+            if p_lower.startswith("re:"):
+                try:
+                    if re.search(pattern[3:], cmd, re.IGNORECASE):
+                        return True
+                except re.error:
+                    continue
+            else:
+                if p_lower in cmd_lower:
+                    return True
         return False
 
     @staticmethod

@@ -470,6 +470,12 @@ async def clear_memory():
     return {"status": "ok"}
 
 
+@router.get("/context-usage")
+async def get_context_usage(conversation_id: int = Query(default=0, ge=0)):
+    """返回当前会话的上下文分类占用（系统提示词/工具及子智能体/对话消息/MCP/技能）与上限设置。"""
+    return await get_agent().get_conversation_context_usage(conversation_id)
+
+
 # ============================================================
 # 直接流式聊天端点 — 前端通过 POST /api/chat/stream 直连
 # ============================================================
@@ -526,6 +532,8 @@ async def direct_stream_chat(req: StreamChatRequest):
                     yield f"event: confirm_needed\ndata: {json.dumps({k: event.get(k) for k in ('call_id', 'tool', 'args', 'reason') if event.get(k) is not None}, ensure_ascii=False)}\n\n"
                 elif event_type == "tool_blocked":
                     yield f"event: tool_blocked\ndata: {json.dumps({k: event.get(k) for k in ('tool', 'reason') if event.get(k) is not None}, ensure_ascii=False)}\n\n"
+                elif event_type == "usage":
+                    yield f"event: usage\ndata: {json.dumps(event, ensure_ascii=False)}\n\n"
                 elif event_type == "done":
                     yield f"event: done\ndata: {json.dumps({'content': event.get('content', '')}, ensure_ascii=False)}\n\n"
                     return

@@ -4,10 +4,10 @@ from fastapi import APIRouter, Request
 from fastapi.responses import HTMLResponse
 from fastapi.templating import Jinja2Templates
 
-from ..config import BASE_DIR
+from ..config import BUNDLE_DIR
 
 router = APIRouter(tags=["pages"])
-templates = Jinja2Templates(directory=str(BASE_DIR / "templates"))
+templates = Jinja2Templates(directory=str(BUNDLE_DIR / "templates"))
 
 
 @router.get("/", response_class=HTMLResponse)

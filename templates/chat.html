@@ -153,6 +153,78 @@
         </div>
         <input type="file" id="file-upload" multiple hidden onchange="handleFileUpload(event)">
       </div>
+
+      <!-- 底部遥测与上下文用量条（参考图1 WorkBuddy + 图2 DSH） -->
+      <div class="chat-telemetry-bar" id="chat-telemetry-bar">
+        <div class="telemetry-item" id="telemetry-speed" title="当前会话轮次、步数与生成速度">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 14l4-4"/><path d="M3.34 19a10 10 0 1 1 17.32 0"/></svg>
+          <span id="telemetry-turns-text">0 轮 0 步</span>
+          <span class="telemetry-dot">·</span>
+          <span id="telemetry-tps-text">-- tok/s</span>
+        </div>
+        <div class="telemetry-item" id="telemetry-tokens" title="本轮累计 Token 消耗与 Prompt 缓存命中率">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M21 12c0 1.66-4 3-9 3s-9-1.34-9-3"/><path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"/></svg>
+          <span id="telemetry-tok-text">0 tok</span>
+          <span class="telemetry-dot">·</span>
+          <span id="telemetry-cache-text">缓存命中 0%</span>
+        </div>
+        <div class="context-widget" id="context-widget">
+          <button type="button" class="telemetry-ctx-btn" id="telemetry-ctx-btn" onclick="toggleContextPopover(event)" title="点击查看上下文占用明细并调节最大上下文长度">
+            <svg class="ctx-ring-svg" width="15" height="15" viewBox="0 0 20 20">
+              <circle class="ctx-ring-bg" cx="10" cy="10" r="7.5" fill="none" stroke-width="2.2"/>
+              <circle class="ctx-ring-fg" id="ctx-ring-fg" cx="10" cy="10" r="7.5" fill="none" stroke-width="2.2" stroke-dasharray="47.12" stroke-dashoffset="47.12" transform="rotate(-90 10 10)"/>
+            </svg>
+            <span id="telemetry-ctx-pct">0%</span>
+          </button>
+
+          <div class="context-popover" id="context-popover" style="display:none" onclick="event.stopPropagation()">
+            <div class="context-popover-header">
+              <span class="context-popover-title">上下文用量</span>
+              <button type="button" class="context-popover-close" onclick="closeContextPopover()">&times;</button>
+            </div>
+            <div class="context-popover-headline">
+              <span class="context-popover-pct" id="ctx-pop-pct">0.0%</span>
+              <span class="context-popover-used" id="ctx-pop-used">已使用 0 / 64.0K</span>
+            </div>
+            <div class="context-stacked-bar" id="ctx-stacked-bar">
+              <span class="ctx-seg ctx-seg-sys" id="ctx-seg-sys" style="width:0%"></span>
+              <span class="ctx-seg ctx-seg-tools" id="ctx-seg-tools" style="width:0%"></span>
+              <span class="ctx-seg ctx-seg-msgs" id="ctx-seg-msgs" style="width:0%"></span>
+              <span class="ctx-seg ctx-seg-mcp" id="ctx-seg-mcp" style="width:0%"></span>
+              <span class="ctx-seg ctx-seg-skills" id="ctx-seg-skills" style="width:0%"></span>
+            </div>
+            <div class="context-breakdown-list">
+              <div class="context-breakdown-row">
+                <span class="ctx-row-label"><i class="ctx-dot ctx-dot-sys"></i>系统提示词</span>
+                <span class="ctx-row-val" id="ctx-val-sys">0%</span>
+              </div>
+              <div class="context-breakdown-row">
+                <span class="ctx-row-label"><i class="ctx-dot ctx-dot-tools"></i>工具及子智能体</span>
+                <span class="ctx-row-val" id="ctx-val-tools">0%</span>
+              </div>
+              <div class="context-breakdown-row">
+                <span class="ctx-row-label"><i class="ctx-dot ctx-dot-msgs"></i>对话消息</span>
+                <span class="ctx-row-val" id="ctx-val-msgs">0%</span>
+              </div>
+              <div class="context-breakdown-row">
+                <span class="ctx-row-label"><i class="ctx-dot ctx-dot-mcp"></i>连接器及MCP</span>
+                <span class="ctx-row-val" id="ctx-val-mcp">0%</span>
+              </div>
+              <div class="context-breakdown-row">
+                <span class="ctx-row-label"><i class="ctx-dot ctx-dot-skills"></i>技能</span>
+                <span class="ctx-row-val" id="ctx-val-skills">0%</span>
+              </div>
+            </div>
+            <div class="context-slider-section">
+              <div class="context-slider-label" id="ctx-slider-label">64K 上下文 · 适中</div>
+              <input type="range" class="context-slider" id="ctx-window-slider" min="0" max="5" step="1" value="1" oninput="onContextSliderInput(this.value)" onchange="onContextSliderCommit(this.value)">
+              <div class="context-slider-ticks">
+                <span>32K</span><span>64K</span><span>128K</span><span>200K</span><span>400K</span><span>600K</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
     </div>
   </div>
 
@@ -160,5 +232,5 @@
 {% endblock %}
 
 {% block scripts %}
-<script src="/static/js/chat.js?v=20261222a"></script>
+<script src="/static/js/chat.js?v=20261228a"></script>
 {% endblock %}
